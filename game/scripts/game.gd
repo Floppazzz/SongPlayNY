@@ -12,13 +12,15 @@ const PAPER := Color("f5f3ec")
 const MUTED := Color("9697a2")
 const GOLD := Color("f4c84e")
 const CORAL := Color("ff6872")
-const BASE_SIZE := Vector2(1440, 900)
-const MIN_WINDOW_SIZE := Vector2i(1152, 720)
+const BASE_SIZE := Vector2(1920, 1080)
+const MIN_WINDOW_SIZE := Vector2i(1280, 720)
+const EDITOR_MARGIN := 40.0
 const BALL_MARGIN := 0.012
 const BALL_HALF_WIDTH_SECONDS := 0.12
 # Скорость отклика шарика по вертикали (вверх/вниз), 1/сек.
-const BALL_RESPONSE_UP := 3.4
-const BALL_RESPONSE_DOWN := 2.8
+const BALL_RESPONSE_UP := 5.0
+const BALL_RESPONSE_DOWN := 6.0
+const MAP_SCREEN_SECONDS := 7.0
 const OBSTACLE_SHAPES := ["triangle", "trapezoid", "rectangle", "dome"]
 # Версия формата экспортируемой карты (чтобы в будущем можно было менять формат).
 const MAP_FORMAT_VERSION := 1
@@ -62,6 +64,8 @@ var input_frames_grabbed := 0
 
 var elapsed := 0.0
 var duration := 180.0
+var playback_start := 0.0
+var playback_end := 0.0
 var ball_y := 0.5
 var target_y := 0.5
 var music_clock := 0.0
@@ -80,6 +84,8 @@ var editor_shape := "triangle"
 var editor_obstacle_width := 1.8
 var editor_obstacle_depth := 0.16
 var editor_selected_obstacle := -1
+var editor_drag_obstacle := -1
+var editor_drag_offset_time := 0.0
 var editor_obstacles: Array[Dictionary] = []
 var editor_lyrics: Array[Dictionary] = []
 var editor_lyric_text := ""
@@ -88,6 +94,7 @@ var editor_list_scroll := 0
 var editor_list_rect := Rect2()
 var editor_list_visible := 1
 var editor_timeline_rect := Rect2()
+var editor_trim_rect := Rect2()
 var editor_field_rect := Rect2()
 var editor_song_picker := false
 var editor_song_scroll := 0
@@ -96,6 +103,8 @@ var editor_import_picker := false
 var editor_import_paths: Array[String] = []
 var editor_import_scroll := 0
 var editor_import_hover_index := -1
+var editor_trim_start := 0.0
+var editor_trim_end := 0.0
 # С какого момента начинать заезд (секунды). Общий и для обычной игры, и для теста карты.
 var map_start_time := 0.0
 # Действие, которое выполняется в меню паузы при возврате из теста карты.
@@ -135,11 +144,11 @@ func _ready() -> void:
 
 func _setup_editor_text() -> void:
 	editor_text_edit = TextEdit.new()
-	editor_text_edit.position = Vector2(40, 198)
-	editor_text_edit.size = Vector2(500, 180)
+	editor_text_edit.position = Vector2(EDITOR_MARGIN + 10.0, 216.0)
+	editor_text_edit.size = Vector2(460, 120)
 	editor_text_edit.placeholder_text = "Вставь текст песни: одна строка — одна строка."
 	editor_text_edit.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
-	editor_text_edit.add_theme_font_size_override("font_size", 16)
+	editor_text_edit.add_theme_font_size_override("font_size", 14)
 	editor_text_edit.add_theme_color_override("font_color", PAPER)
 	editor_text_edit.add_theme_color_override("font_placeholder_color", MUTED)
 	editor_text_edit.add_theme_color_override("caret_color", GOLD)
@@ -149,10 +158,10 @@ func _setup_editor_text() -> void:
 	normal_style.border_color = BORDER
 	normal_style.set_border_width_all(1)
 	normal_style.set_corner_radius_all(8)
-	normal_style.content_margin_left = 12.0
-	normal_style.content_margin_right = 12.0
-	normal_style.content_margin_top = 10.0
-	normal_style.content_margin_bottom = 10.0
+	normal_style.content_margin_left = 10.0
+	normal_style.content_margin_right = 10.0
+	normal_style.content_margin_top = 8.0
+	normal_style.content_margin_bottom = 8.0
 	var focus_style := normal_style.duplicate()
 	focus_style.border_color = GOLD
 	editor_text_edit.add_theme_stylebox_override("normal", normal_style)
@@ -202,14 +211,22 @@ func _process(delta: float) -> void:
 			countdown = 0.0
 			music.stream_paused = false
 			_start_music_clock(elapsed)
+			if elapsed >= playback_end:
+				elapsed = playback_end
+				_finish(true)
 	elif mode == "map_editor":
 		if editor_playing:
 			elapsed = minf(duration, _music_time())
-			if elapsed >= duration:
+			if elapsed >= minf(duration, playback_end):
+				elapsed = minf(duration, playback_end)
 				editor_playing = false
 				music.stop()
 	elif mode == "game" and not is_paused:
 		elapsed = _music_time()
+		if elapsed >= playback_end:
+			elapsed = playback_end
+			_finish(true)
+			return
 		if bool(settings.voice_enabled) and (mic_live or mic_attempted):
 			target_y = lerpf(1.0, 0.0, _voice_strength())
 		# Шарик реагирует на голос заметно быстрее по вертикали: подъём и спуск
@@ -302,8 +319,15 @@ func _draw() -> void:
 				if hit_id != "pause_continue" and hit_id != "pause_restart" and hit_id != "pause_settings" and hit_id != "pause_main_menu":
 					hitboxes.erase(key)
 	if notice_left > 0.0 and not notice.is_empty() and not (mode in ["game", "countdown"] and not is_paused) and mode != "settings" and not (pause_menu and not pause_settings):
-		var notice_y := 128.0 if mode == "map_editor" else size.y - 25.0
-		_center_text(notice, Vector2(size.x * 0.5, notice_y), 14, CORAL)
+		if mode == "map_editor":
+			var toast_w := minf(520.0, size.x * 0.42)
+			var toast := Rect2(size.x - toast_w - 18.0, 12.0, toast_w, 42.0)
+			draw_rect(toast, Color("15161e"), true, -1.0, 8.0)
+			draw_rect(toast, BORDER, false, 1.0, 8.0)
+			var toast_text := _ellipsize(notice, maxi(12, int((toast_w - 24.0) / 7.5)))
+			draw_string(font, Vector2(toast.position.x + 12.0, toast.position.y + 26.0), toast_text, HORIZONTAL_ALIGNMENT_LEFT, toast.size.x - 24.0, 12, CORAL)
+		else:
+			_center_text(notice, Vector2(size.x * 0.5, size.y - 25.0), 14, CORAL)
 
 
 func _header(size: Vector2) -> void:
@@ -395,33 +419,60 @@ func _draw_songs(size: Vector2) -> void:
 
 func _draw_map_editor(size: Vector2) -> void:
 	_header(size)
-	if not tracks.is_empty():
-		_center_text(_ellipsize(str(tracks[selected_song].title), 50), Vector2(size.x * 0.5, 78), 12, MUTED)
-	_center_text("РЕДАКТОР КАРТЫ", Vector2(size.x * 0.5, 101), 20, PAPER)
-	var field := Rect2(555, 150, size.x - 575, size.y - 330)
+	var margin := 32.0
+	var right := size.x - margin
+	var left_width := clampf(size.x * 0.30, 360.0, 500.0)
+	var gap := 16.0
+	var field_x := margin + left_width + gap
+	var field_width := right - field_x
+	var main_top := 128.0
+	var main_bottom := size.y - 248.0
+	var main_height := maxf(220.0, main_bottom - main_top)
+	var song_y := main_top + 2.0
+	var song_h := 30.0
+	var field_header := Rect2(field_x, song_y, field_width, 28.0)
+	var field := Rect2(field_x, field_header.end.y + 4.0, field_width, maxf(120.0, main_bottom - field_header.end.y - 4.0))
 	editor_field_rect = field
-	_panel(field, Color("0e0f16"))
-	_draw_corridor(field.grow(-1), true)
-	# Выбор песни для карты прямо в редакторе.
-	_button("editor_song_prev", Rect2(24, 136, 32, 26), "‹")
+	var timeline := Rect2(margin, size.y - 224.0, size.x - margin * 2.0, 18.0)
+	editor_timeline_rect = timeline
+	var controls_y := size.y - 145.0
+	var obstacle_y := size.y - 50.0
+	var trim_y := size.y - 102.0
+
+	if not tracks.is_empty():
+		_center_text(_ellipsize(str(tracks[selected_song].title), 60), Vector2(size.x * 0.5, 83.0), 12, MUTED)
+	_center_text("РЕДАКТОР КАРТЫ", Vector2(size.x * 0.5, 105.0), 20, PAPER)
+
+	# Панель текста и строк занимает фиксированную колонку, чтобы ширина трассы оставалась удобной.
+	var left_panel := Rect2(margin, main_top, left_width, main_height)
+	_panel(left_panel, Color("101119"))
+	_button("editor_song_prev", Rect2(margin + 8.0, song_y, 30.0, song_h), "‹")
 	var song_name := str(tracks[selected_song].title) if not tracks.is_empty() else "Нет песен"
-	_button("editor_song_pick", Rect2(60, 136, 330, 26), "♪ " + _ellipsize(song_name, 34))
-	_button("editor_song_next", Rect2(394, 136, 32, 26), "›")
-	draw_string(font, Vector2(40, 186), "ТЕКСТ ПЕСНИ · ВСТАВЬ ТЕКСТ И ОТМЕТЬ СТРОКИ ПОД МУЗЫКУ", HORIZONTAL_ALIGNMENT_LEFT, 500, 13, GOLD)
-	var list_rect := Rect2(40, 432, 500, maxf(120.0, size.y - 692.0))
+	_button("editor_song_pick", Rect2(margin + 44.0, song_y, left_width - 88.0, song_h), "♪ " + _ellipsize(song_name, 46))
+	_button("editor_song_next", Rect2(margin + left_width - 38.0, song_y, 30.0, song_h), "›")
+	draw_string(font, Vector2(margin + 12.0, main_top + 70.0), "ТЕКСТ ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
+	var hint := "Вставь текст и отмечай строки под музыку"
+	draw_string(font, Vector2(margin + 12.0, main_top + 88.0), hint, HORIZONTAL_ALIGNMENT_LEFT, left_width - 24.0, 10, MUTED)
+	var text_y := main_top + 98.0
+	var text_h := clampf(main_height * 0.25, 78.0, 126.0)
+	editor_text_edit.position = Vector2(margin + 10.0, text_y)
+	editor_text_edit.size = Vector2(left_width - 20.0, text_h)
+	var list_y := text_y + text_h + 10.0
+	var actions_y := main_bottom - 38.0
+	var list_rect := Rect2(margin + 8.0, list_y, left_width - 16.0, maxf(76.0, actions_y - list_y - 8.0))
 	editor_list_rect = list_rect
 	_panel(list_rect, Color("0e0f16"))
 	var timed_count := 0
 	for line in editor_lyrics:
 		if float(line.time) >= 0.0:
 			timed_count += 1
-	draw_string(font, list_rect.position + Vector2(14, 21), "СТРОКИ И ВРЕМЯ · ОТМЕЧЕНО %d / %d" % [timed_count, editor_lyrics.size()], HORIZONTAL_ALIGNMENT_LEFT, list_rect.size.x - 204, 11, MUTED)
-	_button("editor_line_minus", Rect2(list_rect.end.x - 190.0, list_rect.position.y + 5.0, 56.0, 22.0), "−0.1")
-	_button("editor_line_plus", Rect2(list_rect.end.x - 130.0, list_rect.position.y + 5.0, 56.0, 22.0), "+0.1")
-	_button("editor_line_clear", Rect2(list_rect.end.x - 70.0, list_rect.position.y + 5.0, 60.0, 22.0), "СБРОС")
-	var row_h := 28.0
-	var list_top := list_rect.position.y + 32.0
-	var visible := maxi(1, int((list_rect.size.y - 38.0) / row_h))
+	draw_string(font, list_rect.position + Vector2(10.0, 20.0), "%d / %d СТРОК" % [timed_count, editor_lyrics.size()], HORIZONTAL_ALIGNMENT_LEFT, 110.0, 10, MUTED)
+	_button("editor_line_minus", Rect2(list_rect.end.x - 170.0, list_rect.position.y + 4.0, 48.0, 22.0), "−0.1")
+	_button("editor_line_plus", Rect2(list_rect.end.x - 116.0, list_rect.position.y + 4.0, 48.0, 22.0), "+0.1")
+	_button("editor_line_clear", Rect2(list_rect.end.x - 62.0, list_rect.position.y + 4.0, 56.0, 22.0), "СБРОС")
+	var row_h := 26.0
+	var list_top := list_rect.position.y + 31.0
+	var visible := maxi(1, int((list_rect.size.y - 36.0) / row_h))
 	editor_list_visible = visible
 	if editor_lyric_line < 0:
 		editor_lyric_line = 0
@@ -433,59 +484,72 @@ func _draw_map_editor(size: Vector2) -> void:
 		editor_list_scroll = editor_lyric_line - visible + 1
 	editor_list_scroll = clampi(editor_list_scroll, 0, maxi(0, editor_lyrics.size() - visible))
 	if editor_lyrics.is_empty():
-		_center_text("Вставь текст песни в поле выше", Vector2(list_rect.get_center().x, list_top + 40.0), 12, MUTED)
+		_center_text("Вставь текст песни выше", Vector2(list_rect.get_center().x, list_top + 24.0), 11, MUTED)
 	else:
 		for row_index in range(editor_list_scroll, mini(editor_lyrics.size(), editor_list_scroll + visible)):
 			var line: Dictionary = editor_lyrics[row_index]
-			var row := Rect2(list_rect.position.x + 8.0, list_top + float(row_index - editor_list_scroll) * row_h, list_rect.size.x - 16.0, row_h - 3.0)
+			var row := Rect2(list_rect.position.x + 5.0, list_top + float(row_index - editor_list_scroll) * row_h, list_rect.size.x - 10.0, row_h - 2.0)
 			var selected := row_index == editor_lyric_line
 			if selected:
 				draw_rect(row, Color("24291e"), true)
 				draw_rect(row, Color("778e43"), false, 1.0)
 			elif row.has_point(get_local_mouse_position()):
 				draw_rect(row, Color(1, 1, 1, 0.05), true)
-			var stamp := _clock_ms(float(line.time)) if float(line.time) >= 0.0 else "—:——.——"
-			draw_string(font, row.position + Vector2(8, 18), stamp, HORIZONTAL_ALIGNMENT_LEFT, 82, 11, GOLD if float(line.time) >= 0.0 else MUTED)
-			draw_string(font, row.position + Vector2(92, 18), _ellipsize(str(line.text), 44), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 100, 12, PAPER if selected else Color("d7d5cf"))
+			var stamp := _clock_ms(float(line.time)) if float(line.time) >= 0.0 else "без времени"
+			draw_string(font, row.position + Vector2(7.0, 16.0), stamp, HORIZONTAL_ALIGNMENT_LEFT, 82.0, 10, GOLD if float(line.time) >= 0.0 else MUTED)
+			draw_string(font, row.position + Vector2(91.0, 16.0), _ellipsize(str(line.text), 48), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 98.0, 11, PAPER if selected else Color("d7d5cf"))
 			_add_hit("editor_line_%d" % row_index, row)
-	var timeline := Rect2(40, size.y - 176, size.x - 80, 22)
-	editor_timeline_rect = timeline
-	draw_rect(timeline, Color("30313b"), true)
-	# Сначала метки шкалы, затем кликабельные области выступов на трассе —
-	# при перекрытии приоритет у самого выступа.
+	var lyric_w := (left_width - 24.0) / 3.0
+	_button("editor_add_lyric", Rect2(margin + 8.0, actions_y, lyric_w, 32.0), "ОТМЕТИТЬ", true)
+	_button("editor_distribute_lyrics", Rect2(margin + 12.0 + lyric_w, actions_y, lyric_w, 32.0), "РАСПРЕДЕЛИТЬ")
+	_button("editor_save_lyrics", Rect2(margin + 16.0 + lyric_w * 2.0, actions_y, lyric_w, 32.0), "СОХРАНИТЬ ТЕКСТ")
+
+	# Заголовок трассы объединяет подсказку и частые действия, не перекрывая само поле.
+	draw_rect(field_header, Color("0e0f16"), true, -1.0, 7.0)
+	draw_rect(field_header, BORDER, false, 1.0, 7.0)
+	var toolbar_right := field_header.end.x - 6.0
+	var toolbar_y := field_header.position.y + 2.0
+	var toolbar_h := 24.0
+	var toolbar_items := [
+		["editor_export", "ЭКСПОРТ", 82.0],
+		["editor_import", "ИМПОРТ", 78.0],
+		["editor_open_maps_folder", "ПАПКА", 66.0],
+		["editor_save", "СОХРАНИТЬ", 94.0],
+		["editor_test", "ТЕСТ", 58.0],
+	]
+	for item in toolbar_items:
+		var item_width: float = item[2]
+		toolbar_right -= item_width
+		_button(str(item[0]), Rect2(toolbar_right, toolbar_y, item_width, toolbar_h), str(item[1]), str(item[0]) == "editor_save")
+		toolbar_right -= 4.0
+	var obstacle_count := "%d ВЫСТУПОВ" % editor_obstacles.size()
+	draw_string(font, Vector2(field_header.position.x + 10.0, field_header.position.y + 18.0), obstacle_count, HORIZONTAL_ALIGNMENT_LEFT, maxf(70.0, toolbar_right - field_header.position.x - 18.0), 10, GOLD if not editor_obstacles.is_empty() else MUTED)
+	_panel(field, Color("0e0f16"))
+	_draw_corridor(field.grow(-1.0), true)
+	var selected_obstacle := editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size()
+
+	# Метки песни и выступов читаются независимо друг от друга на общей шкале.
+	draw_rect(timeline, Color("30313b"), true, -1.0, 7.0)
 	for obstacle_index in range(editor_obstacles.size()):
 		var obstacle: Dictionary = editor_obstacles[obstacle_index]
 		var fraction := clampf(float(obstacle.time) / maxf(duration, 1.0), 0.0, 1.0)
 		var marker_x := timeline.position.x + timeline.size.x * fraction
 		var obstacle_selected := obstacle_index == editor_selected_obstacle
-		draw_rect(Rect2(marker_x - 2.0, timeline.position.y - 4.0, 4.0, timeline.size.y + 8.0), PAPER if obstacle_selected else GOLD, true)
-		_add_hit("editor_obstacle_marker_%d" % obstacle_index, Rect2(marker_x - 8.0, timeline.position.y - 6.0, 16.0, timeline.size.y + 12.0))
+		draw_rect(Rect2(marker_x - 2.0, timeline.position.y - 3.0, 4.0, timeline.size.y + 6.0), PAPER if obstacle_selected else GOLD, true)
+		_add_hit("editor_obstacle_marker_%d" % obstacle_index, Rect2(marker_x - 7.0, timeline.position.y - 5.0, 14.0, timeline.size.y + 10.0))
 	for line in editor_lyrics:
 		if float(line.time) < 0.0:
 			continue
 		var lyric_x := timeline.position.x + timeline.size.x * clampf(float(line.time) / maxf(duration, 1.0), 0.0, 1.0)
-		draw_circle(Vector2(lyric_x, timeline.get_center().y), 5.0, CORAL)
+		draw_circle(Vector2(lyric_x, timeline.get_center().y), 4.0, CORAL)
 	var progress_x := timeline.position.x + timeline.size.x * clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
-	draw_line(Vector2(progress_x, timeline.position.y - 8.0), Vector2(progress_x, timeline.end.y + 8.0), CORAL, 2.0)
-	# Метка старта заезда — зелёный флажок на шкале.
+	draw_line(Vector2(progress_x, timeline.position.y - 5.0), Vector2(progress_x, timeline.end.y + 5.0), Color("ffffff"), 2.0)
 	var start_x := timeline.position.x + timeline.size.x * clampf(map_start_time / maxf(duration, 1.0), 0.0, 1.0)
-	draw_line(Vector2(start_x, timeline.position.y - 10.0), Vector2(start_x, timeline.end.y + 10.0), Color("6fd36f"), 3.0)
-	draw_colored_polygon(PackedVector2Array([Vector2(start_x, timeline.position.y - 10.0), Vector2(start_x + 14.0, timeline.position.y - 5.0), Vector2(start_x, timeline.position.y)]), Color("6fd36f"))
-	_add_hit("editor_timeline", timeline.grow(10.0))
-	_center_text("ВРЕМЯ %s / %s" % [_clock(elapsed), _clock(duration)], Vector2(size.x * 0.5, size.y - 143), 16, GOLD)
-	# Строка настроек старта заезда и обмена картами.
-	var map_y := size.y - 122.0
-	draw_string(font, Vector2(40, map_y + 22), "СТАРТ ЗАЕЗДА:", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, MUTED)
-	_button("editor_start_minus", Rect2(160, map_y, 34, 28), "−1")
-	_center_text(_clock_ms(map_start_time), Vector2(252, map_y + 14), 13, GOLD)
-	_button("editor_start_plus", Rect2(310, map_y, 34, 28), "+1")
-	_button("editor_start_here", Rect2(352, map_y, 118, 28), "СТАРТ С ТЕКУЩЕГО")
-	_button("editor_start_clear", Rect2(478, map_y, 78, 28), "С НУЛЯ")
-	_button("editor_export", Rect2(size.x - 680, map_y, 145, 28), "ЭКСПОРТ КАРТЫ")
-	_button("editor_import", Rect2(size.x - 525, map_y, 145, 28), "ИМПОРТ КАРТЫ")
-	_button("editor_open_maps_folder", Rect2(size.x - 370, map_y, 110, 28), "ПАПКА КАРТ")
-	_button("editor_save", Rect2(size.x - 250, map_y, 110, 28), "СОХРАНИТЬ", true)
-	_button("editor_test", Rect2(size.x - 130, map_y, 120, 28), "ИГРАТЬ КАРТУ")
+	draw_line(Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x, timeline.end.y + 7.0), Color("6fd36f"), 3.0)
+	draw_colored_polygon(PackedVector2Array([Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x + 12.0, timeline.position.y - 3.0), Vector2(start_x, timeline.position.y + 1.0)]), Color("6fd36f"))
+	_add_hit("editor_timeline", timeline.grow(8.0))
+	_center_text("ОТРЕЗОК %s — %s" % [_clock_ms(editor_trim_start), _clock_ms(editor_trim_end)], Vector2(size.x * 0.5, timeline.position.y - 16.0), 12, GOLD)
+	_center_text("ВРЕМЯ %s / %s" % [_clock(elapsed), _clock(duration)], Vector2(size.x * 0.5, size.y - 192.0), 14, MUTED)
 	if not editor_import_picker:
 		var preview_line := _lyric_now()
 		if preview_line.is_empty() and not editor_lyrics.is_empty() and editor_lyric_line >= 0 and editor_lyric_line < editor_lyrics.size():
@@ -493,54 +557,83 @@ func _draw_map_editor(size: Vector2) -> void:
 			var selected_stamp := _clock_ms(float(selected_line.time)) if float(selected_line.time) >= 0.0 else "без времени"
 			preview_line = "ВЫБРАНО [%s] %s" % [selected_stamp, str(selected_line.text)]
 		if preview_line.is_empty():
-			preview_line = "Текст: вставь строки слева"
-		_center_text(_ellipsize(preview_line, 54), Vector2(size.x * 0.75, size.y - 203), 13, MUTED)
-	var selected_obstacle := editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size()
-	var shown_width := float(editor_obstacle_width)
-	var shown_depth := float(editor_obstacle_depth)
+			preview_line = "Добавь текст песни в левую панель"
+		var preview_font_size := 19
+		var preview_max_width := size.x - margin * 2.0
+		while preview_font_size > 12 and font.get_string_size(preview_line, HORIZONTAL_ALIGNMENT_LEFT, -1, preview_font_size).x > preview_max_width:
+			preview_font_size -= 1
+		var preview_text := preview_line
+		if preview_font_size <= 12:
+			var char_w := font.get_string_size("М", HORIZONTAL_ALIGNMENT_LEFT, -1, preview_font_size).x + 0.5
+			preview_text = _ellipsize(preview_line, maxi(10, int(preview_max_width / char_w)))
+		_center_text(preview_text, Vector2(size.x * 0.5, size.y - 163.0), preview_font_size, GOLD if not editor_lyrics.is_empty() else MUTED)
+
+	# Верхняя строка дока — прослушивание и точная установка старта заезда.
+	_button("editor_back", Rect2(margin, controls_y, 86.0, 34.0), "НАЗАД")
+	_button("editor_seek_back", Rect2(margin + 92.0, controls_y, 62.0, 34.0), "−5 СЕК")
+	_button("editor_play", Rect2(margin + 160.0, controls_y, 112.0, 34.0), "СТОП" if editor_playing else "СЛУШАТЬ", true)
+	_button("editor_seek_forward", Rect2(margin + 278.0, controls_y, 62.0, 34.0), "+5 СЕК")
+	var start_clock := _clock_ms(map_start_time)
+	var start_w := font.get_string_size(start_clock, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
+	var start_group_w := 28.0 + 8.0 + start_w + 8.0 + 28.0 + 8.0 + 132.0 + 6.0 + 68.0
+	var start_group_x := right - start_group_w
+	draw_string(font, Vector2(start_group_x, controls_y - 4.0), "СТАРТ ЗАЕЗДА", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, MUTED)
+	_button("editor_start_minus", Rect2(start_group_x, controls_y + 3.0, 28.0, 28.0), "−1")
+	_center_text(start_clock, Vector2(start_group_x + 36.0 + start_w * 0.5, controls_y + 17.0), 12, GOLD)
+	_button("editor_start_plus", Rect2(start_group_x + 44.0 + start_w, controls_y + 3.0, 28.0, 28.0), "+1")
+	var start_here_x := start_group_x + 80.0 + start_w
+	_button("editor_start_here", Rect2(start_here_x, controls_y + 3.0, 132.0, 28.0), "С ТЕКУЩЕГО")
+	_button("editor_start_clear", Rect2(start_here_x + 138.0, controls_y + 3.0, 68.0, 28.0), "С НУЛЯ")
+
+	# Отрезок исходной песни ограничивает аудио разметки, не меняя длительность карты.
+	var trim_label := "ОБРЕЗКА ПЕСНИ · ПЛЮС · %s — %s" % [_clock_ms(editor_trim_start), _clock_ms(editor_trim_end)]
+	draw_string(font, Vector2(margin + 6.0, trim_y + 14.0), trim_label, HORIZONTAL_ALIGNMENT_LEFT, 500.0, 9, MUTED)
+	_button("editor_trim_mark_start", Rect2(right - 294.0, trim_y - 2.0, 142.0, 24.0), "НАЧАЛО = ТЕКУЩЕЕ")
+	_button("editor_trim_mark_end", Rect2(right - 146.0, trim_y - 2.0, 142.0, 24.0), "КОНЕЦ = ТЕКУЩЕЕ")
+	var trim_bar := Rect2(margin, trim_y + 22.0, size.x - margin * 2.0, 12.0)
+	editor_trim_rect = trim_bar
+	draw_rect(trim_bar, Color("30313b"), true, -1.0, 6.0)
+	var trim_start_x := trim_bar.position.x + trim_bar.size.x * clampf(editor_trim_start / maxf(duration, 1.0), 0.0, 1.0)
+	var trim_end_x := trim_bar.position.x + trim_bar.size.x * clampf(editor_trim_end / maxf(duration, 1.0), 0.0, 1.0)
+	draw_rect(Rect2(trim_start_x, trim_bar.position.y, maxf(2.0, trim_end_x - trim_start_x), trim_bar.size.y), Color("8b7130"), true)
+	draw_line(Vector2(trim_start_x, trim_bar.position.y - 4.0), Vector2(trim_start_x, trim_bar.end.y + 4.0), GOLD, 3.0)
+	draw_line(Vector2(trim_end_x, trim_bar.position.y - 4.0), Vector2(trim_end_x, trim_bar.end.y + 4.0), GOLD, 3.0)
+	_add_hit("editor_trim_timeline", trim_bar.grow(5.0))
+
+	# Нижняя строка держит создание и настройку выступа в одном месте.
 	var shown_side := editor_side
 	var shown_shape := editor_shape
+	var shown_width := float(editor_obstacle_width)
+	var shown_depth := float(editor_obstacle_depth)
 	if selected_obstacle:
 		var selected_data: Dictionary = editor_obstacles[editor_selected_obstacle]
 		shown_width = float(selected_data.width)
 		shown_depth = float(selected_data.depth)
 		shown_side = str(selected_data.side)
 		shown_shape = str(selected_data.shape)
-		_center_text("ВЫБРАН ВЫСТУП %d · %s · %s" % [editor_selected_obstacle + 1, _clock_ms(float(selected_data.time)), _shape_label(shown_shape)], Vector2(field.position.x + 180.0, field.end.y - 18.0), 12, PAPER)
-		_button("editor_obstacle_deselect", Rect2(field.end.x - 170.0, field.position.y + 10.0, 160.0, 30.0), "СНЯТЬ ВЫБОР")
-	else:
-		_center_text("Клик по выступу на трассе или метке шкалы — выбрать и редактировать", Vector2(field.position.x + 180.0, field.end.y - 18.0), 11, MUTED)
-	var y := size.y - 72.0
-	_button("editor_back", Rect2(24, y, 112, 42), "НАЗАД")
-	_button("editor_seek_back", Rect2(144, y, 70, 42), "−5 СЕК")
-	_button("editor_play", Rect2(222, y, 122, 42), "СТОП" if editor_playing else "СЛУШАТЬ", true)
-	_button("editor_seek_forward", Rect2(352, y, 70, 42), "+5 СЕК")
-	_button("editor_side", Rect2(430, y, 125, 42), "СВЕРХУ" if shown_side == "top" else "СНИЗУ")
-	_button("editor_shape", Rect2(563, y, 170, 42), _shape_label(shown_shape))
-	_button("editor_add", Rect2(741, y, 158, 42), "ДОБАВИТЬ ВЫСТУП", true)
-	_button("editor_remove", Rect2(907, y, 175, 42), "УДАЛИТЬ ВЫБРАННЫЙ" if selected_obstacle else "УДАЛИТЬ ПОСЛЕДНИЙ")
-	_button("editor_obs_width_minus", Rect2(1090, y, 38, 42), "−")
-	_center_text("%.1f с" % shown_width, Vector2(1166, y + 21), 12, GOLD)
-	_button("editor_obs_width_plus", Rect2(1204, y, 38, 42), "+")
-	_button("editor_obs_depth_minus", Rect2(1250, y, 38, 42), "−")
-	_center_text("%d%%" % roundi(shown_depth * 100.0), Vector2(1316, y + 21), 12, GOLD)
-	_button("editor_obs_depth_plus", Rect2(1344, y, 38, 42), "+")
-	draw_string(font, Vector2(1090, y - 8), "ШИРИНА", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, MUTED)
-	draw_string(font, Vector2(1250, y - 8), "ВЫСОТА", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, MUTED)
-	_button("editor_add_lyric", Rect2(40, size.y - 248, 150, 48), "ОТМЕТИТЬ СТРОКУ", true)
-	_button("editor_distribute_lyrics", Rect2(198, size.y - 248, 150, 48), "РАСПРЕДЕЛИТЬ")
-	_button("editor_save_lyrics", Rect2(356, size.y - 248, 150, 48), "СОХРАНИТЬ ТЕКСТ")
-	var controls_y := size.y - 190.0
+	var obstacle_bar := Rect2(margin, obstacle_y - 4.0, size.x - margin * 2.0, 44.0)
+	draw_rect(obstacle_bar, Color("0e0f16"), true, -1.0, 9.0)
+	draw_rect(obstacle_bar, BORDER, false, 1.0, 9.0)
+	_button("editor_add", Rect2(margin + 6.0, obstacle_y, 138.0, 34.0), "ДОБАВИТЬ ВЫСТУП", true)
+	_button("editor_remove", Rect2(margin + 150.0, obstacle_y, 158.0, 34.0), "УДАЛИТЬ ВЫБРАННЫЙ" if selected_obstacle else "УДАЛИТЬ ПОСЛЕДНИЙ")
+	_button("editor_side", Rect2(margin + 314.0, obstacle_y, 88.0, 34.0), "СВЕРХУ" if shown_side == "top" else "СНИЗУ")
+	_button("editor_shape", Rect2(margin + 408.0, obstacle_y, 132.0, 34.0), _shape_label(shown_shape))
+	var params_x := right - 224.0
+	draw_line(Vector2(params_x - 10.0, obstacle_y + 5.0), Vector2(params_x - 10.0, obstacle_y + 30.0), BORDER, 1.0)
+	_button("editor_obs_width_minus", Rect2(params_x, obstacle_y, 24.0, 34.0), "−")
+	_center_text("%.1f с" % shown_width, Vector2(params_x + 54.0, obstacle_y + 17.0), 11, GOLD)
+	_button("editor_obs_width_plus", Rect2(params_x + 84.0, obstacle_y, 24.0, 34.0), "+")
+	_button("editor_obs_depth_minus", Rect2(params_x + 116.0, obstacle_y, 24.0, 34.0), "−")
+	_center_text("%d%%" % roundi(shown_depth * 100.0), Vector2(params_x + 170.0, obstacle_y + 17.0), 11, GOLD)
+	_button("editor_obs_depth_plus", Rect2(params_x + 200.0, obstacle_y, 24.0, 34.0), "+")
+
 	if not editor_song_picker:
-		# Кликабельные области выступов в поле трассы добавляем последними,
-		# чтобы они имели приоритет над остальными элементами.
 		for obstacle_index in range(editor_obstacles.size()):
-			var hit_rect := _obstacle_screen_rect(field.grow(-1), editor_obstacles[obstacle_index])
+			var hit_rect := _obstacle_screen_rect(field.grow(-1.0), editor_obstacles[obstacle_index])
 			if hit_rect.size.x > 0.0:
 				_add_hit("editor_obstacle_%d" % obstacle_index, hit_rect)
 	if editor_song_picker:
 		_draw_editor_song_picker(size)
-		# Оставляем активными только элементы окна выбора песни.
 		for key in hitboxes.keys():
 			var hit_id := str(key)
 			if not hit_id.begins_with("editor_song_") and not hit_id.begins_with("editor_pick_song_"):
@@ -601,12 +694,21 @@ func _draw_editor_song_picker(size: Vector2) -> void:
 	var row_h := 52.0
 	var list_top := panel.position.y + 52.0
 	var visible := maxi(1, int((panel.size.y - 72.0) / row_h))
-	editor_song_scroll = clampi(editor_song_scroll, 0, maxi(0, tracks.size() - visible))
+	var song_indices: Array[int] = []
+	for song_index in range(tracks.size()):
+		if _song_version(str(tracks[song_index].title)) == "plus":
+			song_indices.append(song_index)
+	if song_indices.is_empty():
+		for song_index in range(tracks.size()):
+			if _song_version(str(tracks[song_index].title)) == "":
+				song_indices.append(song_index)
+	editor_song_scroll = clampi(editor_song_scroll, 0, maxi(0, song_indices.size() - visible))
 	if tracks.is_empty():
 		_center_text("Библиотека пуста", panel.get_center(), 14, MUTED)
 		return
-	for i in range(editor_song_scroll, mini(tracks.size(), editor_song_scroll + visible)):
-		var row := Rect2(panel.position.x + 14.0, list_top + float(i - editor_song_scroll) * row_h, panel.size.x - 28.0, row_h - 6.0)
+	for row_index in range(editor_song_scroll, mini(song_indices.size(), editor_song_scroll + visible)):
+		var i := song_indices[row_index]
+		var row := Rect2(panel.position.x + 14.0, list_top + float(row_index - editor_song_scroll) * row_h, panel.size.x - 28.0, row_h - 6.0)
 		var selected := i == selected_song
 		draw_rect(row, Color("24291e") if selected else (PANEL_HOVER if row.has_point(get_local_mouse_position()) else Color("20212b")), true)
 		draw_rect(row, Color("778e43") if selected else BORDER, false, 1.0)
@@ -618,7 +720,7 @@ func _draw_editor_song_picker(size: Vector2) -> void:
 			_center_text("ВЫБРАНА", Vector2(row.end.x - 56.0, row.get_center().y), 10, GOLD)
 		_add_hit("editor_pick_song_%d" % i, row)
 	# Прокрутка списка в окне выбора.
-	if tracks.size() > visible:
+	if song_indices.size() > visible:
 		_button("editor_song_scroll_up", Rect2(panel.end.x - 44.0, panel.position.y + 52.0, 30.0, 30.0), "↑")
 		_button("editor_song_scroll_down", Rect2(panel.end.x - 44.0, panel.end.y - 40.0, 30.0, 30.0), "↓")
 
@@ -676,7 +778,7 @@ func _draw_game(size: Vector2) -> void:
 	var name := str(tracks[selected_song].title) if not tracks.is_empty() else "Трасса"
 	if pause_from_editor:
 		name = _map_group_key(str(tracks[selected_song].id)) + " · МИНУС"
-	name = _ellipsize(name, maxi(12, int((size.x - 60.0 - status_width - 20.0) / 9.5)))
+	name = _ellipsize(name, maxi(12, int((size.x - 60.0 - status_width - 20.0) / 8.5)))
 	draw_string(font, Vector2(30, 104), name, HORIZONTAL_ALIGNMENT_LEFT, title_width, 19, PAPER)
 	draw_string(font, Vector2(30, 101), status, HORIZONTAL_ALIGNMENT_RIGHT, size.x - 60.0, 11, MUTED)
 	var field := Rect2(10, 123, size.x - 20, size.y - 274)
@@ -745,8 +847,8 @@ func _draw_pause_menu(size: Vector2) -> void:
 
 
 func _obstacle_screen_rect(rect: Rect2, obstacle: Dictionary) -> Rect2:
-	var ball_x := rect.position.x + rect.size.x * 0.5
-	var screen_speed := rect.size.x / 9.5
+	var ball_x := rect.position.x + rect.size.x * (0.24 if mode == "map_editor" else 0.5)
+	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
 	var center_time := float(obstacle.time) + float(obstacle.width) * 0.5
 	var center_x := ball_x + (center_time - elapsed) * screen_speed
 	var half_width := maxf(float(obstacle.width) * screen_speed * 0.5, 2.0)
@@ -759,8 +861,8 @@ func _obstacle_screen_rect(rect: Rect2, obstacle: Dictionary) -> Rect2:
 
 
 func _hit_test_obstacle(rect: Rect2, obstacle: Dictionary, point: Vector2) -> bool:
-	var ball_x := rect.position.x + rect.size.x * 0.5
-	var screen_speed := rect.size.x / 9.5
+	var ball_x := rect.position.x + rect.size.x * (0.24 if mode == "map_editor" else 0.5)
+	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
 	var center_time := float(obstacle.time) + float(obstacle.width) * 0.5
 	var center_x := ball_x + (center_time - elapsed) * screen_speed
 	var half_width := maxf(float(obstacle.width) * screen_speed * 0.5, 2.0)
@@ -788,10 +890,11 @@ func _hit_test_obstacle(rect: Rect2, obstacle: Dictionary, point: Vector2) -> bo
 func _draw_finish_line(rect: Rect2) -> void:
 	if rect.size.x <= 0.0 or rect.size.y <= 0.0:
 		return
-	var screen_speed := rect.size.x / 9.5
-	var ball_x := rect.position.x + rect.size.x * 0.5
-	var finish_x := ball_x + maxf(0.0, duration - elapsed) * screen_speed
-	if finish_x - 22.0 > rect.end.x:
+	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
+	var ball_x := rect.position.x + rect.size.x * (0.24 if mode == "map_editor" else 0.5)
+	var finish_time := editor_trim_end if mode == "map_editor" else playback_end
+	var finish_x := ball_x + (finish_time - elapsed) * screen_speed
+	if finish_x + 22.0 < rect.position.x or finish_x - 22.0 > rect.end.x:
 		return
 	draw_rect(Rect2(finish_x - 4.0, rect.position.y, 8.0, rect.size.y), Color("f4c84e"), true)
 	var cell := 12.0
@@ -810,68 +913,54 @@ func _draw_corridor(rect: Rect2, preview: bool) -> void:
 	if preview and mode != "map_editor":
 		_draw_preview_corridor(rect)
 		return
-	var ball_x := rect.position.x + rect.size.x * 0.5
-	var screen_speed := rect.size.x / 9.5
-	draw_rect(rect, Color("8b8b89"))
-	var active_obstacles: Array = editor_obstacles if mode == "map_editor" else obstacles
+	var ball_x := rect.position.x + rect.size.x * 0.24 if preview and mode == "map_editor" else rect.position.x + rect.size.x * 0.5
+	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
+	draw_rect(rect, Color("111116"))
+	var samples := maxi(192, int(ceil(rect.size.x / 3.0)))
+	var top_edge := PackedVector2Array()
+	var bottom_edge := PackedVector2Array()
+	for i in range(samples + 1):
+		var x := rect.position.x + rect.size.x * float(i) / float(samples)
+		var time := elapsed + (x - ball_x) / screen_speed
+		var bounds := _editor_bounds(time) if mode == "map_editor" else _corridor_at(time)
+		top_edge.append(Vector2(x, rect.position.y + bounds.x * rect.size.y))
+		bottom_edge.append(Vector2(x, rect.position.y + bounds.y * rect.size.y))
+	var track := top_edge.duplicate()
+	for i in range(bottom_edge.size() - 1, -1, -1):
+		track.append(bottom_edge[i])
+	draw_colored_polygon(track, Color("8b8b89"))
+	for edge in [top_edge, bottom_edge]:
+		var smooth_edge := _smooth_track_edge(edge)
+		draw_polyline(smooth_edge, Color(0.02, 0.02, 0.025, 0.95), 14.0, true)
+		draw_polyline(smooth_edge, Color("c18c1e"), 9.0, true)
+		draw_polyline(smooth_edge, Color("f4c84e"), 5.0, true)
+		draw_polyline(smooth_edge, Color("fff0a0"), 1.5, true)
 	_draw_finish_line(rect)
-	for obstacle in active_obstacles:
-		var center_time := float(obstacle.time) + float(obstacle.width) * 0.5
-		var center_x := ball_x + (center_time - elapsed) * screen_speed
-		var visible_width := float(obstacle.width) * screen_speed
-		if center_x + visible_width < rect.position.x or center_x - visible_width > rect.end.x:
-			continue
-		var selected_obstacle := preview and mode == "map_editor" and active_obstacles.find(obstacle) == editor_selected_obstacle
-		var half_width := maxf(visible_width * 0.5, 2.0)
-		var base_y := rect.position.y if obstacle.side == "top" else rect.end.y
-		var tip_y := base_y + float(obstacle.depth) * rect.size.y if obstacle.side == "top" else base_y - float(obstacle.depth) * rect.size.y
-		var silhouette := PackedVector2Array()
-		match str(obstacle.shape):
-			"triangle":
-				silhouette = PackedVector2Array([Vector2(center_x - half_width, base_y), Vector2(center_x, tip_y), Vector2(center_x + half_width, base_y)])
-			"rectangle":
-				silhouette = PackedVector2Array([Vector2(center_x - half_width, base_y), Vector2(center_x - half_width, tip_y), Vector2(center_x + half_width, tip_y), Vector2(center_x + half_width, base_y)])
-			"dome":
-				var steps := 20
-				silhouette.append(Vector2(center_x - half_width, base_y))
-				for step in range(steps + 1):
-					var u := float(step) / float(steps)
-					var x := center_x - half_width + visible_width * u
-					var arc := sin(u * PI)
-					var y := base_y + (tip_y - base_y) * arc
-					silhouette.append(Vector2(x, y))
-				silhouette.append(Vector2(center_x + half_width, base_y))
-			_:
-				var shoulder := half_width * 0.56
-				silhouette = PackedVector2Array([Vector2(center_x - half_width, base_y), Vector2(center_x - shoulder, tip_y), Vector2(center_x + shoulder, tip_y), Vector2(center_x + half_width, base_y)])
-		var cutout := silhouette.duplicate()
-		if obstacle.side == "top":
-			cutout.append(Vector2(center_x + half_width, rect.position.y))
-			cutout.append(Vector2(center_x - half_width, rect.position.y))
-		else:
-			cutout.append(Vector2(center_x + half_width, rect.end.y))
-			cutout.append(Vector2(center_x - half_width, rect.end.y))
-		draw_colored_polygon(cutout, Color("2b2f3a") if selected_obstacle else Color("111116"))
-		var outline := silhouette.duplicate()
-		if obstacle.shape != "rectangle":
-			outline.append(silhouette[0])
-		if selected_obstacle:
-			draw_polyline(outline, Color("f4c84e"), 12.0, true)
-			draw_polyline(outline, Color("fff4c2"), 4.0, true)
-		else:
-			draw_polyline(outline, Color(0.04, 0.04, 0.04, 0.9), 12.0, true)
-			draw_polyline(outline, Color("e9bd30"), 6.0, true)
-			draw_polyline(outline, Color("ffe064"), 2.0, true)
-		if preview and selected_obstacle:
-			# Маркер размера выбранного выступа: подсказка, что его можно тянуть/править.
-			var handle_x := center_x
-			var handle_y := base_y + (tip_y - base_y) * 0.5
-			draw_circle(Vector2(handle_x, handle_y), 7.0, Color("15161e"), true)
-			draw_arc(Vector2(handle_x, handle_y), 7.0, 0.0, TAU, 24, Color("f4c84e"), 2.0, true)
-	if not preview:
+	if preview and mode == "map_editor" and editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size():
+		var obstacle: Dictionary = editor_obstacles[editor_selected_obstacle]
+		var marker_time := float(obstacle.time) + float(obstacle.width) * 0.5
+		var marker_x := ball_x + (marker_time - elapsed) * screen_speed
+		var marker_y := rect.position.y + (0.04 if obstacle.side == "top" else 0.96) * rect.size.y
+		draw_circle(Vector2(marker_x, marker_y), 7.0, Color("15161e"), true)
+		draw_arc(Vector2(marker_x, marker_y), 7.0, 0.0, TAU, 24, GOLD, 2.0, true)
+	if not preview or mode == "map_editor":
 		var ball_radius := clampf(rect.size.y * 0.043, 20.0, 32.0)
-		var ball_center_y := clampf(rect.position.y + ball_y * rect.size.y, rect.position.y + ball_radius, rect.end.y - ball_radius)
+		var ball_y_position := 0.5 if preview else ball_y
+		var ball_center_y := clampf(rect.position.y + ball_y_position * rect.size.y, rect.position.y + ball_radius, rect.end.y - ball_radius)
 		_draw_ball(Vector2(ball_x, ball_center_y), ball_radius)
+
+
+func _smooth_track_edge(points: PackedVector2Array) -> PackedVector2Array:
+	if points.size() < 3:
+		return points
+	var smooth := PackedVector2Array([points[0]])
+	for i in range(points.size() - 1):
+		var a := points[i]
+		var b := points[i + 1]
+		smooth.append(a.lerp(b, 0.25))
+		smooth.append(a.lerp(b, 0.75))
+	smooth.append(points[points.size() - 1])
+	return smooth
 
 
 func _fill_wall(rect: Rect2, depths: PackedVector2Array, from_top: bool) -> void:
@@ -1163,9 +1252,26 @@ func _sync_editor_selection() -> void:
 
 
 func _editor_seek_to(new_time: float) -> void:
-	elapsed = clampf(new_time, 0.0, duration)
+	elapsed = clampf(new_time, editor_trim_start, editor_trim_end)
 	if editor_playing:
 		_start_editor_audio()
+
+
+func _set_editor_trim(start_time: float, end_time: float) -> void:
+	var min_gap := minf(0.1, duration)
+	var start := clampf(start_time, 0.0, maxf(0.0, duration - min_gap))
+	var finish := clampf(end_time, start + min_gap, duration)
+	if finish <= start:
+		_show_notice("Оставь в отрезке хотя бы %.1f сек" % min_gap)
+		return
+	editor_trim_start = start
+	editor_trim_end = finish
+	map_start_time = clampf(map_start_time, start, maxf(start, finish - 0.05))
+	if elapsed < start or elapsed > finish:
+		elapsed = start
+	if editor_playing:
+		_start_editor_audio()
+	_show_notice("Отрезок плюсовой песни: %s — %s" % [_clock_ms(start), _clock_ms(finish)])
 
 
 func _hit_obstacle_at_point(point: Vector2) -> int:
@@ -1224,6 +1330,11 @@ func _open_map_editor() -> void:
 	editor_song_index = selected_song
 	var item: Dictionary = tracks[selected_song]
 	duration = maxf(1.0, float(item.duration))
+	var saved_trim := _load_map_trim(str(item.id), duration)
+	editor_trim_start = saved_trim.x
+	editor_trim_end = saved_trim.y
+	playback_start = editor_trim_start
+	playback_end = editor_trim_end
 	lyrics = _read_lyrics(str(item.lyrics), duration)
 	var saved_lyrics := _load_map_lyrics(str(item.id))
 	editor_lyrics.clear()
@@ -1246,6 +1357,7 @@ func _open_map_editor() -> void:
 	editor_text_edit.text = editor_lyric_text
 	editor_obstacles = _load_map(str(item.id))
 	map_start_time = _load_map_start(str(item.id), duration)
+	map_start_time = clampf(map_start_time, editor_trim_start, editor_trim_end)
 	editor_selected_obstacle = -1
 	elapsed = map_start_time
 	editor_playing = false
@@ -1261,13 +1373,21 @@ func _start_editor_audio(track_index := -1) -> void:
 		music.stop()
 	music.stream_paused = false
 	var audio_index := selected_song if track_index < 0 else clampi(track_index, 0, tracks.size() - 1)
-	var stream := _load_audio(str(tracks[audio_index].audio))
+	var audio_track := tracks[audio_index]
+	var stream := _load_audio(str(audio_track.audio))
 	if stream == null:
 		_show_notice("Не удалось открыть аудио для редактора")
 		return
 	music.stream = stream
 	_apply_volume()
-	music.play(elapsed)
+	var is_plus_source := _song_version(str(audio_track.title)) == "plus"
+	var audio_start := editor_trim_start if audio_index == selected_song and is_plus_source else playback_start
+	var audio_end := editor_trim_end if audio_index == selected_song and is_plus_source else playback_end
+	var audio_time := elapsed
+	if audio_time < audio_start or audio_time >= audio_end - 0.05:
+		audio_time = audio_start
+	music.play(audio_time)
+	elapsed = audio_time
 	_start_music_clock(elapsed)
 	editor_playing = true
 
@@ -1293,8 +1413,21 @@ func _open_song_for_editor(new_index: int) -> void:
 func _editor_cycle_song(direction: int) -> void:
 	if tracks.is_empty():
 		return
-	var next := posmod(selected_song + direction, tracks.size())
-	_open_song_for_editor(next)
+	var song_indices: Array[int] = []
+	for i in range(tracks.size()):
+		if _song_version(str(tracks[i].title)) == "plus":
+			song_indices.append(i)
+	if song_indices.is_empty():
+		for i in range(tracks.size()):
+			if _song_version(str(tracks[i].title)) == "":
+				song_indices.append(i)
+	if song_indices.is_empty():
+		return
+	var current_position := song_indices.find(selected_song)
+	if current_position < 0:
+		current_position = 0
+	var next_position := posmod(current_position + direction, song_indices.size())
+	_open_song_for_editor(song_indices[next_position])
 
 
 func _shape_label(shape: String) -> String:
@@ -1322,7 +1455,7 @@ func _editor_set_obstacle_width(value: float) -> void:
 
 
 func _editor_set_obstacle_depth(value: float) -> void:
-	editor_obstacle_depth = clampf(value, 0.04, 0.45)
+	editor_obstacle_depth = clampf(value, 0.04, 1.0)
 	if editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size():
 		editor_obstacles[editor_selected_obstacle].depth = editor_obstacle_depth
 
@@ -1423,6 +1556,17 @@ func _editor_clicked(id: String) -> void:
 			_editor_set_start_time(elapsed)
 		"editor_start_clear":
 			_editor_set_start_time(0.0)
+		"editor_trim_mark_start":
+			_set_editor_trim(elapsed, editor_trim_end)
+		"editor_trim_mark_end":
+			_set_editor_trim(editor_trim_start, elapsed)
+		"editor_trim_timeline":
+			var trim_fraction := clampf((get_local_mouse_position().x - editor_trim_rect.position.x) / maxf(1.0, editor_trim_rect.size.x), 0.0, 1.0)
+			var trim_time := trim_fraction * duration
+			if absf(trim_time - editor_trim_start) <= absf(trim_time - editor_trim_end):
+				_set_editor_trim(trim_time, editor_trim_end)
+			else:
+				_set_editor_trim(editor_trim_start, trim_time)
 		"editor_export":
 			_export_map()
 		"editor_import":
@@ -1475,7 +1619,7 @@ func _start_map_test() -> void:
 	if tracks.is_empty():
 		return
 	var play_index := _paired_song_index(selected_song, "minus")
-	if play_index == selected_song and _song_version(str(tracks[selected_song].title)) == "plus":
+	if play_index == selected_song and _song_version(str(tracks[selected_song].title)) != "minus":
 		_show_notice("Добавь минусовую версию песни, чтобы играть карту")
 		return
 	if _song_version(str(tracks[play_index].title)) != "minus":
@@ -1490,14 +1634,25 @@ func _start_map_test() -> void:
 	_sync_editor_lines_from_text()
 	_save_map()
 	var chart_duration := duration
+	var trim_start := editor_trim_start
+	var trim_end := editor_trim_end
 	selected_song = play_index
-	duration = maxf(1.0, float(tracks[selected_song].duration))
+	var minus_duration := maxf(1.0, float(tracks[selected_song].duration))
+	duration = minus_duration
+	var time_scale := duration / maxf(chart_duration, 0.05)
+	playback_start = clampf(trim_start * time_scale, 0.0, maxf(0.0, duration - 0.05))
+	playback_end = clampf(trim_end * time_scale, playback_start + 0.05, duration)
 	obstacles = editor_obstacles.duplicate(true)
+	for obstacle in obstacles:
+		obstacle.time = float(obstacle.time) * time_scale
+		obstacle.width = float(obstacle.width) * time_scale
 	_build_corridor()
 	ball_y = 0.5
 	target_y = 0.5
-	elapsed = clampf(map_start_time, 0.0, maxf(0.0, duration - 0.05))
+	elapsed = clampf(map_start_time * time_scale, playback_start, maxf(playback_start, playback_end - 0.05))
 	lyrics = _built_timed_lyrics()
+	for line in lyrics:
+		line.time = float(line.time) * time_scale
 	if absf(duration - chart_duration) > 0.5:
 		_show_notice("Длительность минуса отличается от плюса: проверь синхронизацию")
 	# Перед пробным заездом микрофон перезапускаем: после музыкального
@@ -1601,6 +1756,8 @@ func _build_map_document() -> Dictionary:
 		"song_title": _map_group_key(str(tracks[selected_song].id)) if not tracks.is_empty() else "",
 		"source_version": "plus",
 		"duration": duration,
+		"trim_start": editor_trim_start,
+		"trim_end": editor_trim_end,
 		"start_time": map_start_time,
 		"obstacles": editor_obstacles.duplicate(true),
 		"lyrics": _built_timed_lyrics(),
@@ -1681,7 +1838,7 @@ func _parse_map_document(text: String) -> Dictionary:
 			for line in raw_lyrics:
 				if line is Dictionary and line.has("time") and line.has("text"):
 					parsed_lyrics.append({"time": float(line.time), "text": str(line.text)})
-		result = {"obstacles": obstacles, "start_time": start_time, "lyrics": parsed_lyrics, "song_title": str(parsed.get("song_title", parsed.get("song", ""))), "duration": float(parsed.get("duration", 0.0))}
+		result = {"obstacles": obstacles, "start_time": start_time, "trim_start": float(parsed.get("trim_start", 0.0)), "trim_end": float(parsed.get("trim_end", parsed.get("duration", 0.0))), "lyrics": parsed_lyrics, "song_title": str(parsed.get("song_title", parsed.get("song", ""))), "duration": float(parsed.get("duration", 0.0))}
 	return result
 
 
@@ -1691,7 +1848,32 @@ func _map_document_for_song(song_id: String) -> Dictionary:
 		path = _legacy_map_path(song_id)
 	if not FileAccess.file_exists(path):
 		return {}
-	return _parse_map_document(FileAccess.get_file_as_string(path))
+	var document := _parse_map_document(FileAccess.get_file_as_string(path))
+	if document.has("duration"):
+		for track in tracks:
+			if str(track.id) == song_id:
+				var track_length := float(track.duration)
+				var chart_length := float(document.duration)
+				if chart_length > 0.0 and absf(track_length - chart_length) > 0.5:
+					var ratio := track_length / chart_length
+					for obstacle in document.get("obstacles", []):
+						obstacle.time = float(obstacle.time) * ratio
+						obstacle.width = float(obstacle.width) * ratio
+					for line in document.get("lyrics", []):
+						line.time = float(line.time) * ratio
+					document.start_time = float(document.get("start_time", 0.0)) * ratio
+					document.trim_start = float(document.get("trim_start", 0.0)) * ratio
+					document.trim_end = float(document.get("trim_end", chart_length)) * ratio
+					document.duration = track_length
+				break
+	return document
+
+
+func _load_map_trim(song_id: String, song_length: float) -> Vector2:
+	var document := _map_document_for_song(song_id)
+	var start := clampf(float(document.get("trim_start", 0.0)), 0.0, maxf(0.0, song_length - 0.1))
+	var finish := clampf(float(document.get("trim_end", song_length)), start + minf(0.1, song_length), song_length)
+	return Vector2(start, finish)
 
 
 func _load_map(song_id: String) -> Array[Dictionary]:
@@ -1804,7 +1986,7 @@ func _safe_file_name(value: String) -> String:
 
 
 func _editor_set_start_time(value: float) -> void:
-	map_start_time = clampf(value, 0.0, maxf(0.0, duration - 0.05))
+	map_start_time = clampf(value, editor_trim_start, maxf(editor_trim_start, editor_trim_end - 0.05))
 	elapsed = map_start_time
 	settings.map_start_time = map_start_time
 	_save_settings()
@@ -1831,13 +2013,17 @@ func _start_game() -> void:
 	if stream == null:
 		_show_notice("Не удалось открыть песню: " + str(item.audio.get_file()))
 		return
-	elapsed = 0.0
+	duration = maxf(1.0, float(item.duration))
+	var saved_trim := _load_map_trim(str(item.id), duration)
+	playback_start = saved_trim.x
+	playback_end = saved_trim.y
 	music_clock_active = false
 	music_clock = 0.0
 	pause_menu = false
 	pause_settings = false
 	pause_from_editor = false
-	duration = maxf(1.0, float(item.duration))
+	map_start_time = clampf(_load_map_start(str(item.id), duration), playback_start, maxf(playback_start, playback_end - 0.05))
+	elapsed = map_start_time
 	ball_y = 0.5
 	target_y = 0.5
 	score = 0
@@ -2027,14 +2213,45 @@ func _import_bundled_songs() -> void:
 		if not bundled.current_is_dir() and name.get_extension().to_lower() in ["mp3", "ogg", "oga", "wav", "lrc", "txt"]:
 			var destination := USER_SONGS_DIR.path_join(name)
 			if not FileAccess.file_exists(destination):
-				var source_file := FileAccess.open(SONGS_DIR.path_join(name), FileAccess.READ)
+				var source_path := SONGS_DIR.path_join(name)
+				var source_file := FileAccess.open(source_path, FileAccess.READ)
 				var target_file := FileAccess.open(destination, FileAccess.WRITE)
+				var copied := false
 				if source_file != null and target_file != null:
 					target_file.store_buffer(source_file.get_buffer(source_file.get_length()))
-					target_file.close()
-					source_file.close()
+					copied = source_file.get_length() > 0
+				if source_file != null: source_file.close()
+				if target_file != null: target_file.close()
+				# В экспортированной сборке исходный файл может быть упакован как импортированный ресурс.
+				if not copied and name.get_extension().to_lower() in ["mp3", "ogg", "oga", "wav"]:
+					var stream := _load_audio(source_path)
+					if stream != null and ResourceSaver.save(stream, destination) == OK:
+						copied = true
+		# В экспортированной сборке исходный MP3 заменён на .import; берём из него имя и импортированный ресурс.
+		elif not bundled.current_is_dir() and name.get_extension().to_lower() == "import":
+			var source_path := SONGS_DIR.path_join(name)
+			var original_name := name.trim_suffix(".import")
+			var audio_ext := original_name.get_extension().to_lower()
+			var destination := USER_SONGS_DIR.path_join(original_name)
+			if audio_ext in ["mp3", "ogg", "oga", "wav"] and not FileAccess.file_exists(destination):
+				var import_path := _imported_resource_path(source_path)
+				var stream: AudioStream = null
+				if not import_path.is_empty() and ResourceLoader.exists(import_path):
+					stream = ResourceLoader.load(import_path) as AudioStream
+				if stream != null and ResourceSaver.save(stream, destination) == OK:
+					pass
 		name = bundled.get_next()
 	bundled.list_dir_end()
+
+
+func _imported_resource_path(source_path: String) -> String:
+	var import_file := source_path + ".import"
+	if not FileAccess.file_exists(import_file):
+		return ""
+	var config := ConfigFile.new()
+	if config.load(import_file) != OK:
+		return ""
+	return str(config.get_value("remap", "path", ""))
 
 
 func _read_lyrics(path: String, song_length: float) -> Array[Dictionary]:
@@ -2212,9 +2429,9 @@ func _read_microphone(delta: float) -> void:
 	if mic_attempted and not mic_live:
 		mic_wait_elapsed += delta
 	if not mic_attempted:
-		mic_level = move_toward(mic_level, 0.0, delta * 2.0)
+		mic_level = move_toward(mic_level, 0.0, delta * 8.0)
 		mic_raw_level = 0.0
-		voice_level_smooth = move_toward(voice_level_smooth, 0.0, delta * 2.0)
+		voice_level_smooth = move_toward(voice_level_smooth, 0.0, delta * 8.0)
 		return
 	var rms := -1.0
 	var frames := 0
@@ -2248,9 +2465,9 @@ func _read_microphone(delta: float) -> void:
 			mic_live = true
 		return
 	if not mic_live:
-		mic_level = move_toward(mic_level, 0.0, delta * 2.0)
+		mic_level = move_toward(mic_level, 0.0, delta * 8.0)
 		mic_raw_level = 0.0
-		voice_level_smooth = move_toward(voice_level_smooth, 0.0, delta * 2.0)
+		voice_level_smooth = move_toward(voice_level_smooth, 0.0, delta * 8.0)
 	if mic_wait_elapsed > 1.5 and not mic_live and not mic_warning_shown:
 		mic_warning_shown = true
 		_show_notice("Микрофон не захватывается: проверь устройство и разрешение ОС")
@@ -2463,8 +2680,14 @@ func _resume_map_editor() -> void:
 	selected_song = _paired_song_index(selected_song, "plus")
 	editor_song_index = selected_song
 	mode = "map_editor"
-	elapsed = map_start_time
 	duration = maxf(1.0, float(tracks[selected_song].duration))
+	var saved_trim := _load_map_trim(str(tracks[selected_song].id), duration)
+	editor_trim_start = saved_trim.x
+	editor_trim_end = saved_trim.y
+	playback_start = editor_trim_start
+	playback_end = editor_trim_end
+	map_start_time = _load_map_start(str(tracks[selected_song].id), duration)
+	elapsed = map_start_time
 	editor_playing = false
 	editor_selected_obstacle = -1
 
@@ -2515,6 +2738,18 @@ func _toggle_pause() -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
+		editor_drag_obstacle = -1
+		return
+	if event is InputEventMouseMotion and mode == "map_editor" and editor_drag_obstacle >= 0 and editor_drag_obstacle < editor_obstacles.size():
+		var field := editor_field_rect.grow(-1.0)
+		var ball_x := field.position.x + field.size.x * 0.24
+		var screen_speed := field.size.x / MAP_SCREEN_SECONDS
+		var obstacle: Dictionary = editor_obstacles[editor_drag_obstacle]
+		var center_time: float = elapsed + (event.position.x - ball_x) / screen_speed + editor_drag_offset_time
+		obstacle.time = clampf(center_time - float(obstacle.width) * 0.5, 0.0, maxf(0.0, duration - float(obstacle.width)))
+		queue_redraw()
+		return
 	if mode == "map_editor" and editor_text_edit != null and editor_text_edit.has_focus() and event is InputEventKey:
 		# В поле текста Enter отмечает выбранную строку, Esc выходит из редактора, остальные клавиши работают как обычно.
 		if event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
@@ -2541,12 +2776,26 @@ func _input(event: InputEvent) -> void:
 			editor_list_scroll = maxi(0, editor_list_scroll - 1)
 		elif mode == "map_editor" and event.button_index == MOUSE_BUTTON_WHEEL_DOWN and editor_list_rect.has_point(event.position):
 			editor_list_scroll += 1
+		elif mode == "map_editor" and event.button_index == MOUSE_BUTTON_LEFT and editor_trim_rect.grow(5.0).has_point(event.position):
+			var trim_fraction := clampf((event.position.x - editor_trim_rect.position.x) / maxf(1.0, editor_trim_rect.size.x), 0.0, 1.0)
+			var trim_time := trim_fraction * duration
+			if absf(trim_time - editor_trim_start) <= absf(trim_time - editor_trim_end):
+				_set_editor_trim(trim_time, editor_trim_end)
+			else:
+				_set_editor_trim(editor_trim_start, trim_time)
 		elif event.button_index == MOUSE_BUTTON_LEFT:
 			if mode == "map_editor" and not editor_song_picker:
 				# Клик прямо по выступу в поле трассы выбирает его для редактирования.
 				var clicked_obstacle := _hit_obstacle_at_point(event.position)
 				if clicked_obstacle >= 0 and not _hitbox_contains_control(event.position):
 					_select_editor_obstacle(clicked_obstacle, false)
+					var clicked_data: Dictionary = editor_obstacles[clicked_obstacle]
+					var clicked_center_time := float(clicked_data.time) + float(clicked_data.width) * 0.5
+					var ball_x := editor_field_rect.position.x + editor_field_rect.size.x * 0.24
+					var screen_speed := editor_field_rect.size.x / MAP_SCREEN_SECONDS
+					var pointer_time: float = elapsed + (event.position.x - ball_x) / screen_speed
+					editor_drag_offset_time = clicked_center_time - pointer_time
+					editor_drag_obstacle = clicked_obstacle
 					queue_redraw()
 					return
 			_click(event.position)
