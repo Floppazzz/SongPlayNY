@@ -12,6 +12,12 @@ const PAPER := Color("f5f3ec")
 const MUTED := Color("9697a2")
 const GOLD := Color("f4c84e")
 const CORAL := Color("ff6872")
+const TRACK_WALL_COLOR := Color("20201f")
+const TRACK_INTERIOR_COLOR := Color("14192b")
+const CYAN := Color("f4c84e")
+const VIOLET := Color("f4c84e")
+const PANEL_HIGHLIGHT := Color("f5f3ec")
+const BG_SHADER_PATH := "res://scripts/studio_backdrop.gdshader"
 const BASE_SIZE := Vector2(1920, 1080)
 const MIN_WINDOW_SIZE := Vector2i(1280, 720)
 const EDITOR_MARGIN := 40.0
@@ -30,6 +36,7 @@ const MAP_EXPORT_DIR_NAME := "Голосовой форсаж"
 var mode := "menu"
 var tracks: Array[Dictionary] = []
 var selected_song := 0
+var playback_version := "minus"
 var default_settings := {
 	"voice_enabled": true,
 	"voice_sensitivity": 1.0,
@@ -45,6 +52,7 @@ var hitboxes: Dictionary = {}
 var notice := ""
 var notice_left := 0.0
 var scroll := 0
+var menu_record_angle := 0.0
 
 var music: AudioStreamPlayer
 var mic_player: AudioStreamPlayer
@@ -61,6 +69,7 @@ var mic_raw_level := 0.0
 var input_device_names := PackedStringArray()
 var input_mix_rate := 48000.0
 var input_frames_grabbed := 0
+var mic_read_accumulator := 0.0
 
 var elapsed := 0.0
 var duration := 180.0
@@ -91,6 +100,7 @@ var editor_lyrics: Array[Dictionary] = []
 var editor_lyric_text := ""
 var editor_lyric_line := 0
 var editor_list_scroll := 0
+var editor_list_manual_scroll := false
 var editor_list_rect := Rect2()
 var editor_list_visible := 1
 var editor_timeline_rect := Rect2()
@@ -99,6 +109,7 @@ var editor_field_rect := Rect2()
 var editor_song_picker := false
 var editor_song_scroll := 0
 var editor_song_index := -1
+var editor_song_hover_index := -1
 var editor_import_picker := false
 var editor_import_paths: Array[String] = []
 var editor_import_scroll := 0
@@ -119,17 +130,165 @@ var editor_text_edit: TextEdit
 var rng := RandomNumberGenerator.new()
 
 var font: Font
+var backdrop_rect: ColorRect
+var ambient_particles_node: GPUParticles2D
+var panel_stylebox: StyleBoxFlat
+var button_stylebox: StyleBoxFlat
+var button_hover_stylebox: StyleBoxFlat
+var accent_stylebox: StyleBoxFlat
+var result_glass_stylebox: StyleBoxFlat
+var editor_playhead_line: Line2D
+var editor_time_label: Label
+var editor_lyric_preview_label: Label
+var editor_lyric_refresh_elapsed := 0.0
+var result_intro_progress := 1.0
+var ambient_time := 0.0
+var _last_backdrop_grid_strength := -1.0
+
+# --- Производительность: кэши и статические предрасчёты ---
+# Кэш строк (растяжка, время, склонения) — чтобы не создавать строки каждый кадр.
+var _str_cache: Dictionary = {}
+# Кэш верхнего/нижнего края трассы для игрового поля (пересчёт только при движении).
+var _corridor_cache_valid := false
+var _corridor_cache_sig := ""
+var _corridor_cache_rect := Rect2()
+var _corridor_cache_ball_x := 0.0
+var _corridor_cache_elapsed := -1.0
+var _corridor_cache_mode := ""
+var _corridor_cache_editor_ver := -1
+var _corridor_cache_time := -1.0
+var _corridor_fill_indices := PackedInt32Array()
+var _corridor_fill_points := PackedVector2Array()
+var _track_fill_top := PackedVector2Array()
+var _track_fill_bottom := PackedVector2Array()
+var _corridor_fill_colors := PackedColorArray()
+var _corridor_cache_top := PackedVector2Array()
+var _corridor_cache_bottom := PackedVector2Array()
+var _corridor_cache_track := PackedVector2Array()
+var _corridor_cache_top_smooth := PackedVector2Array()
+var _corridor_cache_bottom_smooth := PackedVector2Array()
+var _corridor_cache_wall_rects_top: Array[PackedVector2Array] = []
+var _corridor_cache_wall_rects_bottom: Array[PackedVector2Array] = []
+var _corridor_cache_finish_x := NAN
+var _corridor_cache_finish_rects: Array[Rect2] = []
+var _corridor_cache_preview_rect := Rect2()
+var _corridor_cache_preview_top := PackedVector2Array()
+var _corridor_cache_preview_bottom := PackedVector2Array()
+var _corridor_cache_preview_track := PackedVector2Array()
+var _corridor_cache_preview_wall_rects_top: Array[PackedVector2Array] = []
+var _corridor_cache_preview_wall_rects_bottom: Array[PackedVector2Array] = []
+var _corridor_cache_preview_sig := ""
+var _editor_data_version := 0
+var _editor_corridor_ver := -1
+var _editor_corridor_sig := ""
+var _editor_corridor_rect := Rect2()
+var _editor_corridor_time := -1.0
+var _editor_corridor_top := PackedVector2Array()
+var _editor_corridor_bottom := PackedVector2Array()
+var _editor_corridor_track := PackedVector2Array()
+var _editor_corridor_top_smooth := PackedVector2Array()
+var _editor_corridor_bottom_smooth := PackedVector2Array()
+var _editor_corridor_wall_rects_top: Array[PackedVector2Array] = []
+var _editor_corridor_wall_rects_bottom: Array[PackedVector2Array] = []
+var _editor_corridor_rect_size := Vector2.ZERO
+var _editor_finish_rects: Array[Rect2] = []
+var _editor_finish_x := NAN
+var _editor_finish_y0 := 0.0
+var _editor_finish_y1 := 0.0
+# Редактор: отдельные слои перерисовки (сетка/трасса/статика/бегунок).
+var _editor_layer_corridor: Node2D
+var _editor_layer_static: Node2D
+var _editor_layer_overlay: Node2D
+var _menu_layer_static: Node2D
+var _menu_layer_label: Node2D
+var _menu_layer_sig := ""
+var _menu_label_center := Vector2.ZERO
+var _menu_label_radius := 0.0
+var _editor_layer_sig := ""
+var _editor_layer_static_sig := ""
+var _editor_layer_overlay_sig := ""
+var _editor_layer_rects: Dictionary = {}
+var _editor_hover_row := -1
+var _editor_hover_obstacle := -1
+# Кэш превью в меню выбора песни (пересчитывается только при смене размера).
+var _preview_sig := ""
+var _preview_top := PackedVector2Array()
+var _preview_bottom := PackedVector2Array()
+var _preview_top_smooth := PackedVector2Array()
+var _preview_bottom_smooth := PackedVector2Array()
+var _preview_wall_rects_top: Array[PackedVector2Array] = []
+var _preview_wall_rects_bottom: Array[PackedVector2Array] = []
+var _preview_stars: Array[Vector3] = []
+var _preview_stars_rect := Rect2()
+var _preview_beams: Array[PackedVector2Array] = []
+var _preview_beams_rect := Rect2()
+var _preview_bg_ready := false
+var _stage_stars: Array[Vector3] = []
+var _stage_stars_rect := Rect2()
+var _stage_beams: Array[PackedVector2Array] = []
+var _stage_beams_rect := Rect2()
+var _songs_list_cache: Array[int] = []
+var _songs_list_key := ""
+var _songs_rows_cache: Array[Dictionary] = []
+var _songs_rows_key := ""
+var _editor_song_indices_cache: Array[int] = []
+var _editor_song_indices_key := ""
+var _map_doc_cache: Dictionary = {}
+var _map_doc_cache_key := ""
+var _lyric_timed_cache: Array[Dictionary] = []
+var _lyric_timed_key := ""
+var _lyric_now_cache := ""
+var _lyric_next_cache := ""
+var _lyric_cache_elapsed := -1.0
+var _lyric_cache_sig := ""
+var _editor_lyric_readout_key := ""
+var _editor_lyric_readout_text := ""
+var _editor_lyric_readout_size := -1
+var _editor_lyric_readout_color := Color.TRANSPARENT
+var _editor_time_text_cache := ""
+var _editor_time_label_text := ""
+var _songs_selected_key := ""
+var _songs_rows_built_key := ""
+var _songs_selected_pair := ""
+# FPS-счётчик.
+const FPS_COUNTER_ENABLED := true
+const FPS_TITLE_INTERVAL := 0.5
+var _fps_title_elapsed := 0.0
+var _fps_value := 0.0
+var _fps_base_title := ""
+var _fps_title_shown := -1
+var _fps_frames := 0
+var _fps_frames_elapsed := 0.0
+# Защита от лишних queue_redraw при движении мыши вне интерактивных зон.
+var _mouse_redraw_rects_key := ""
+var _mouse_redraw_rects: Array[Rect2] = []
+var _mouse_last_pos := Vector2(-1.0, -1.0)
+var _drawing_editor_layer := ""
+# Кэш размеров текста (font.get_string_size — дорогой вызов).
+var _text_width_cache: Dictionary = {}
+# Текущий CanvasItem, на который рисуют хелперы (root или слой редактора).
+var _canvas: CanvasItem = self
+# Хитбоксы, которые рисуют слои редактора (трасса/выступы и статичный слой).
+var _editor_layer_hits: Dictionary = {}
+var _editor_static_hits: Dictionary = {}
+var _editor_overlay_hits: Dictionary = {}
+var _in_editor_layer := ""
 
 
 func _ready() -> void:
-	Engine.max_fps = 0
-	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = 120
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
 	var window := get_window()
 	window.min_size = MIN_WINDOW_SIZE
 	window.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 	window.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
 	window.content_scale_size = Vector2i(BASE_SIZE)
 	font = ThemeDB.fallback_font
+	_build_visual_theme()
+	_setup_studio_backdrop()
+	_setup_editor_layers()
+	_setup_menu_layers()
+	_setup_ambient_particles()
 	_setup_editor_text()
 	_setup_audio()
 	_load_settings()
@@ -140,6 +299,199 @@ func _ready() -> void:
 	_scan_songs()
 	get_window().files_dropped.connect(_on_files_dropped)
 	queue_redraw()
+
+
+func _setup_studio_backdrop() -> void:
+	editor_time_label = Label.new()
+	editor_time_label.name = "EditorTimeReadout"
+	editor_time_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	editor_time_label.add_theme_font_size_override("font_size", 14)
+	editor_time_label.add_theme_color_override("font_color", MUTED)
+	editor_time_label.z_index = 5
+	editor_time_label.visible = false
+	add_child(editor_time_label)
+	editor_lyric_preview_label = Label.new()
+	editor_lyric_preview_label.name = "EditorLyricPreview"
+	editor_lyric_preview_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	editor_lyric_preview_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	editor_lyric_preview_label.add_theme_font_size_override("font_size", 19)
+	editor_lyric_preview_label.add_theme_color_override("font_color", GOLD)
+	editor_lyric_preview_label.z_index = 5
+	editor_lyric_preview_label.visible = false
+	add_child(editor_lyric_preview_label)
+	editor_playhead_line = Line2D.new()
+	editor_playhead_line.name = "EditorPlayhead"
+	editor_playhead_line.points = PackedVector2Array([Vector2(0.0, -5.0), Vector2(0.0, 23.0)])
+	editor_playhead_line.width = 2.0
+	editor_playhead_line.default_color = Color.WHITE
+	editor_playhead_line.z_index = 10
+	editor_playhead_line.visible = false
+	add_child(editor_playhead_line)
+	var backdrop_shader := load(BG_SHADER_PATH) as Shader
+	backdrop_rect = ColorRect.new()
+	backdrop_rect.name = "StudioBackdrop"
+	backdrop_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	backdrop_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	backdrop_rect.z_index = -100
+	if backdrop_shader != null:
+		var backdrop_material := ShaderMaterial.new()
+		backdrop_material.shader = backdrop_shader
+		backdrop_rect.material = backdrop_material
+	else:
+		backdrop_rect.color = BACKGROUND
+	add_child(backdrop_rect)
+	move_child(backdrop_rect, 0)
+
+
+func _setup_editor_layers() -> void:
+	# Слои редактора карт: трасса/выступы/сетка и статичный таймлайн рисуются
+	# отдельными узлами и перерисовываются только при изменении данных или масштаба,
+	# а бегунок времени двигается каждый кадр только через position.x.
+	var layer_script := load("res://scripts/editor_layer.gd") as Script
+	_editor_layer_corridor = _make_editor_layer("corridor", 1, layer_script)
+	_editor_layer_static = _make_editor_layer("static", 2, layer_script)
+	_editor_layer_overlay = _make_editor_layer("overlay", 3, layer_script)
+
+
+func _make_editor_layer(layer_id: String, layer_z: int, layer_script: Script) -> Node2D:
+	var node := Node2D.new()
+	node.name = "EditorLayer_" + layer_id
+	node.set_script(layer_script)
+	node.set("game", self)
+	node.set("layer_name", layer_id)
+	node.z_index = layer_z
+	node.visible = false
+	add_child(node)
+	return node
+
+
+func _setup_menu_layers() -> void:
+	# Статичная часть вертушки (корпус, винил, бороздки, тонарм) рисуется один раз
+	# отдельным слоем, а вращается только лейбл поворотом узла (без перерисовки).
+	var layer_script := load("res://scripts/editor_layer.gd") as Script
+	_menu_layer_static = _make_editor_layer("menu_static", 0, layer_script)
+	_menu_layer_label = _make_editor_layer("menu_label", 1, layer_script)
+
+
+func _menu_layout(size: Vector2) -> Dictionary:
+	var radius := minf(175.0, minf(size.x * 0.16, size.y * 0.22))
+	var deck_width := radius * 2.76
+	var gap := 48.0
+	var button_width := minf(300.0, size.x * 0.25)
+	var group_width := deck_width + gap + button_width
+	var group_left := (size.x - group_width) * 0.5
+	var center := Vector2(group_left + deck_width * 0.5, size.y * 0.5 - 8.0)
+	var buttons_x := group_left + deck_width + gap
+	var button_y := (size.y - 324.0) * 0.5
+	return {"radius": radius, "center": center, "buttons_x": buttons_x, "button_y": button_y, "button_width": button_width}
+
+
+func _sync_menu_layers(size: Vector2) -> void:
+	if _menu_layer_static == null:
+		return
+	var layout := _menu_layout(size)
+	var sig := "%.2f|%.2f|%.2f|%.2f" % [size.x, size.y, layout.radius, layout.center.x]
+	var show_layers := mode == "menu"
+	_menu_layer_static.visible = show_layers
+	_menu_layer_label.visible = show_layers
+	if not show_layers:
+		_menu_layer_sig = ""
+		return
+	var radius: float = layout.radius
+	var center: Vector2 = layout.center
+	var label_center := center + Vector2(-radius * 0.18, 0.0)
+	_menu_label_center = label_center
+	_menu_label_radius = (radius * 0.84 - 4.0) * 0.35
+	_menu_layer_label.position = label_center
+	_menu_layer_label.rotation = menu_record_angle
+	if sig != _menu_layer_sig:
+		_menu_layer_sig = sig
+		_menu_layer_static.queue_redraw()
+		_menu_layer_label.queue_redraw()
+
+
+func draw_menu_layer_static(canvas: CanvasItem) -> void:
+	if mode != "menu":
+		return
+	_canvas = canvas
+	var size := get_viewport_rect().size
+	var layout := _menu_layout(size)
+	_draw_turntable_static(layout.center, layout.radius)
+	_canvas = self
+
+
+func draw_menu_layer_label(canvas: CanvasItem) -> void:
+	if mode != "menu":
+		return
+	_canvas = canvas
+	_draw_record_label(_menu_label_radius, (_menu_label_center - _menu_label_center))
+	_canvas = self
+
+
+func _setup_ambient_particles() -> void:
+	ambient_particles_node = GPUParticles2D.new()
+	ambient_particles_node.name = "StudioDust"
+	ambient_particles_node.position = Vector2(BASE_SIZE.x * 0.5, BASE_SIZE.y * 0.5)
+	ambient_particles_node.amount = 32
+	ambient_particles_node.lifetime = 12.0
+	ambient_particles_node.preprocess = 0.0
+	ambient_particles_node.emitting = true
+	ambient_particles_node.visibility_rect = Rect2(-BASE_SIZE * 0.6, BASE_SIZE * 1.2)
+	ambient_particles_node.texture = _make_particle_texture()
+	var particle_material := ParticleProcessMaterial.new()
+	particle_material.direction = Vector3(0.1, -1.0, 0.0)
+	particle_material.spread = 16.0
+	particle_material.initial_velocity_min = 2.0
+	particle_material.initial_velocity_max = 8.0
+	particle_material.gravity = Vector3(0.0, -0.2, 0.0)
+	particle_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	particle_material.emission_box_extents = Vector3(BASE_SIZE.x * 0.55, BASE_SIZE.y * 0.58, 1.0)
+	particle_material.scale_min = 0.25
+	particle_material.scale_max = 0.8
+	particle_material.color = Color(0.45, 0.74, 1.0, 0.24)
+	ambient_particles_node.process_material = particle_material
+	ambient_particles_node.visibility_rect = Rect2(-BASE_SIZE * 0.6, BASE_SIZE * 1.2)
+	ambient_particles_node.z_index = 1
+	ambient_particles_node.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	add_child(ambient_particles_node)
+	move_child(ambient_particles_node, 1)
+
+
+func _make_particle_texture() -> Texture2D:
+	var image := Image.create(32, 32, false, Image.FORMAT_RGBA8)
+	for y in range(32):
+		for x in range(32):
+			var distance := Vector2(x, y).distance_to(Vector2(15.5, 15.5)) / 15.5
+			var alpha := pow(maxf(0.0, 1.0 - distance), 3.0)
+			image.set_pixel(x, y, Color(1.0, 1.0, 1.0, alpha))
+	return ImageTexture.create_from_image(image)
+
+
+func _build_visual_theme() -> void:
+	panel_stylebox = _make_visual_style(PANEL, BORDER, 13, 0, Color.TRANSPARENT, Vector2.ZERO)
+	button_stylebox = _make_visual_style(Color("20212b"), BORDER, 9, 0, Color.TRANSPARENT, Vector2.ZERO)
+	button_hover_stylebox = _make_visual_style(PANEL_HOVER, VIOLET, 9, 0, Color.TRANSPARENT, Vector2.ZERO)
+	accent_stylebox = _make_visual_style(GOLD, Color("a68c47"), 9, 0, Color.TRANSPARENT, Vector2.ZERO)
+	result_glass_stylebox = _make_visual_style(Color.TRANSPARENT, GOLD, 18, 0, Color.TRANSPARENT, Vector2.ZERO)
+
+
+func _make_visual_style(fill: Color, border: Color, radius: int, shadow: int, shadow_tint: Color, shadow_offset: Vector2) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = fill
+	style.border_color = border
+	style.set_border_width_all(1)
+	style.border_width_top = 2
+	style.set_corner_radius_all(radius)
+	style.shadow_color = shadow_tint
+	style.shadow_size = shadow
+	style.shadow_offset = shadow_offset
+	style.anti_aliasing = true
+	style.anti_aliasing_size = 1.0
+	style.content_margin_left = 12.0
+	style.content_margin_right = 12.0
+	style.content_margin_top = 8.0
+	style.content_margin_bottom = 8.0
+	return style
 
 
 func _setup_editor_text() -> void:
@@ -153,11 +505,7 @@ func _setup_editor_text() -> void:
 	editor_text_edit.add_theme_color_override("font_placeholder_color", MUTED)
 	editor_text_edit.add_theme_color_override("caret_color", GOLD)
 	editor_text_edit.add_theme_color_override("selection_color", Color(0.96, 0.78, 0.31, 0.3))
-	var normal_style := StyleBoxFlat.new()
-	normal_style.bg_color = Color("101119")
-	normal_style.border_color = BORDER
-	normal_style.set_border_width_all(1)
-	normal_style.set_corner_radius_all(8)
+	var normal_style := _make_visual_style(Color("0c1020"), Color("35405c"), 10, 0, Color.TRANSPARENT, Vector2.ZERO)
 	normal_style.content_margin_left = 10.0
 	normal_style.content_margin_right = 10.0
 	normal_style.content_margin_top = 8.0
@@ -167,6 +515,7 @@ func _setup_editor_text() -> void:
 	editor_text_edit.add_theme_stylebox_override("normal", normal_style)
 	editor_text_edit.add_theme_stylebox_override("focus", focus_style)
 	editor_text_edit.text_changed.connect(_on_editor_text_changed)
+	editor_text_edit.z_index = 5
 	editor_text_edit.visible = false
 	add_child(editor_text_edit)
 
@@ -203,6 +552,27 @@ func _place_window_on_screen() -> void:
 
 
 func _process(delta: float) -> void:
+	if mode == "map_editor":
+		var playhead_fraction := clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
+		editor_playhead_line.position = Vector2(editor_timeline_rect.position.x + editor_timeline_rect.size.x * playhead_fraction, editor_timeline_rect.position.y)
+		editor_playhead_line.default_color = Color.WHITE
+		editor_playhead_line.visible = not editor_song_picker and not editor_import_picker
+	var grid_strength := 0.0 if mode in ["game", "countdown"] else 0.008
+	if grid_strength != _last_backdrop_grid_strength and backdrop_rect.material is ShaderMaterial:
+		var backdrop_material := backdrop_rect.material as ShaderMaterial
+		backdrop_material.set_shader_parameter("grid_strength", grid_strength)
+		_last_backdrop_grid_strength = grid_strength
+	if mode in ["menu", "game", "countdown", "win", "crash"]:
+		ambient_time += delta
+	if mode == "menu":
+		menu_record_angle = fposmod(menu_record_angle + delta * 0.72, TAU)
+		if _menu_layer_label != null:
+			_menu_layer_label.rotation = menu_record_angle
+	if mode == "map_editor":
+		var playhead_fraction := clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
+		editor_playhead_line.position = Vector2(editor_timeline_rect.position.x + editor_timeline_rect.size.x * playhead_fraction, editor_timeline_rect.position.y)
+	if mode in ["win", "crash"]:
+		result_intro_progress = minf(result_intro_progress + delta * 1.8, 1.0)
 	_read_microphone(delta)
 	if mode == "countdown":
 		countdown -= delta
@@ -220,6 +590,7 @@ func _process(delta: float) -> void:
 			if elapsed >= minf(duration, playback_end):
 				elapsed = minf(duration, playback_end)
 				editor_playing = false
+				_editor_view_time_cache = elapsed
 				music.stop()
 	elif mode == "game" and not is_paused:
 		elapsed = _music_time()
@@ -242,9 +613,56 @@ func _process(delta: float) -> void:
 			_finish(true)
 		else:
 			score = _obstacles_cleared()
-	if notice_left > 0.0:
-		notice_left -= delta
-	queue_redraw()
+	var notice_was_active := notice_left > 0.0
+	if notice_was_active:
+		notice_left = maxf(0.0, notice_left - delta)
+	if mode == "map_editor":
+		_update_editor_time_label()
+		if editor_playing:
+			editor_lyric_refresh_elapsed += delta
+			if editor_lyric_refresh_elapsed >= 0.1:
+				editor_lyric_refresh_elapsed = 0.0
+				_update_editor_lyric_readout()
+	# Один раз в кадр (в конце) — перерисовка только когда на экране есть анимация.
+	var animate_screen := mode in ["menu", "countdown"] or (mode == "game" and not is_paused)
+	animate_screen = animate_screen or (mode in ["win", "crash"] and result_intro_progress < 1.0)
+	animate_screen = animate_screen or (mode == "settings" and mic_attempted)
+	animate_screen = animate_screen or notice_was_active
+	animate_screen = animate_screen or (mode == "map_editor" and editor_playing)
+	if animate_screen:
+		queue_redraw()
+	_update_fps_title(delta)
+
+
+func _update_fps_title(delta: float) -> void:
+	if not FPS_COUNTER_ENABLED:
+		return
+	_fps_frames += 1
+	_fps_frames_elapsed += delta
+	_fps_title_elapsed += delta
+	if _fps_frames_elapsed >= 0.25:
+		_fps_value = float(_fps_frames) / maxf(_fps_frames_elapsed, 0.0001)
+		_fps_frames = 0
+		_fps_frames_elapsed = 0.0
+	if _fps_title_elapsed < FPS_TITLE_INTERVAL:
+		return
+	_fps_title_elapsed = 0.0
+	if _fps_base_title.is_empty():
+		_fps_base_title = str(ProjectSettings.get_setting("application/config/name", "Голосовой форсаж"))
+	var fps_int := int(roundf(_fps_value))
+	if fps_int == _fps_title_shown:
+		return
+	_fps_title_shown = fps_int
+	get_window().title = "%s — %d FPS" % [_fps_base_title, fps_int]
+
+
+func _update_editor_time_label() -> void:
+	if editor_time_label == null:
+		return
+	var time_text := "ВРЕМЯ %s / %s" % [_clock(elapsed), _clock(duration)]
+	if _editor_time_label_text != time_text:
+		_editor_time_label_text = time_text
+		editor_time_label.text = time_text
 
 
 func _voice_strength() -> float:
@@ -292,16 +710,38 @@ func _music_time() -> float:
 
 
 func _draw() -> void:
+	_canvas = self
+	var is_map_editor := mode == "map_editor"
+	editor_time_label.visible = is_map_editor and not editor_song_picker and not editor_import_picker
+	editor_lyric_preview_label.visible = is_map_editor and not editor_song_picker and not editor_import_picker
+	editor_playhead_line.visible = is_map_editor and not editor_song_picker and not editor_import_picker
+	_editor_layer_corridor.visible = is_map_editor
+	_editor_layer_static.visible = is_map_editor
+	_editor_layer_overlay.visible = is_map_editor
+	_editor_layer_overlay.z_index = 20 if editor_song_picker or editor_import_picker else 3
+	if not is_map_editor:
+		_sync_editor_layers(false)
+	if mode != "menu":
+		_sync_menu_layers(get_viewport_rect().size)
 	hitboxes.clear()
+	if is_map_editor:
+		for key in _editor_layer_hits.keys():
+			hitboxes[key] = _editor_layer_hits[key]
+		for key in _editor_static_hits.keys():
+			hitboxes[key] = _editor_static_hits[key]
+		for key in _editor_overlay_hits.keys():
+			hitboxes[key] = _editor_overlay_hits[key]
 	# Реальный размер видимой области в единицах базового разрешения:
 	# при растяжении/полном экране (aspect expand) он может быть больше BASE_SIZE.
 	var size := get_viewport_rect().size
-	draw_rect(Rect2(Vector2.ZERO, size), BACKGROUND)
+	if is_map_editor:
+		_sync_editor_layers(false)
+	# StudioBackdrop renders the shared background behind every screen.
 	match mode:
 		"menu": _draw_menu(size)
 		"songs": _draw_songs(size)
 		"settings": _draw_settings(size)
-		"map_editor": _draw_map_editor(size)
+		"map_editor": _draw_editor_chrome(size)
 		"game", "countdown": _draw_game(size)
 		_: _draw_result(size)
 	var pause_panel_hit := pause_menu
@@ -318,158 +758,454 @@ func _draw() -> void:
 			else:
 				if hit_id != "pause_continue" and hit_id != "pause_restart" and hit_id != "pause_settings" and hit_id != "pause_main_menu":
 					hitboxes.erase(key)
+	elif is_map_editor and (editor_song_picker or editor_import_picker):
+		for key in hitboxes.keys():
+			var hit_id := str(key)
+			var keep := false
+			if editor_song_picker:
+				keep = hit_id == "editor_song_picker_close" or hit_id.begins_with("editor_pick_song_") or hit_id in ["editor_song_scroll_up", "editor_song_scroll_down"]
+			else:
+				keep = hit_id == "editor_import_picker_close" or hit_id.begins_with("editor_import_map_") or hit_id in ["editor_import_scroll_up", "editor_import_scroll_down"]
+			if not keep:
+				hitboxes.erase(key)
 	if notice_left > 0.0 and not notice.is_empty() and not (mode in ["game", "countdown"] and not is_paused) and mode != "settings" and not (pause_menu and not pause_settings):
 		if mode == "map_editor":
 			var toast_w := minf(520.0, size.x * 0.42)
 			var toast := Rect2(size.x - toast_w - 18.0, 12.0, toast_w, 42.0)
-			draw_rect(toast, Color("15161e"), true, -1.0, 8.0)
-			draw_rect(toast, BORDER, false, 1.0, 8.0)
+			_canvas.draw_rect(toast, Color("15161e"), true, -1.0, 8.0)
+			_canvas.draw_rect(toast, BORDER, false, 1.0, 8.0)
 			var toast_text := _ellipsize(notice, maxi(12, int((toast_w - 24.0) / 7.5)))
-			draw_string(font, Vector2(toast.position.x + 12.0, toast.position.y + 26.0), toast_text, HORIZONTAL_ALIGNMENT_LEFT, toast.size.x - 24.0, 12, CORAL)
+			_canvas.draw_string(font, Vector2(toast.position.x + 12.0, toast.position.y + 26.0), toast_text, HORIZONTAL_ALIGNMENT_LEFT, toast.size.x - 24.0, 12, CORAL)
 		else:
 			_center_text(notice, Vector2(size.x * 0.5, size.y - 25.0), 14, CORAL)
 
 
 func _header(size: Vector2) -> void:
-	draw_line(Vector2(0, 67), Vector2(size.x, 67), Color("292a32"), 1.0, true)
-	draw_rect(Rect2(28, 19, 30, 30), GOLD, true)
-	draw_circle(Vector2(43, 34), 9.0, BACKGROUND)
-	draw_circle(Vector2(43, 34), 3.2, GOLD)
-	draw_string(font, Vector2(70, 39), "ГОЛОСОВОЙ", HORIZONTAL_ALIGNMENT_LEFT, -1, 13, PAPER)
-	draw_string(font, Vector2(166, 39), "ФОРСАЖ", HORIZONTAL_ALIGNMENT_LEFT, -1, 13, GOLD)
+	_canvas.draw_rect(Rect2(0, 67, size.x, 3), Color(CYAN.r, CYAN.g, CYAN.b, 0.18))
+	_canvas.draw_rect(Rect2(0, 69, size.x, 1), Color("29314a"))
 
 
 func _draw_menu(size: Vector2) -> void:
-	_header(size)
-	draw_string(font, Vector2(36, 111), "МУЗЫКАЛЬНАЯ ИГРА С УПРАВЛЕНИЕМ ГОЛОСОМ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
-	draw_string(font, Vector2(32, 190), "Голосовой", HORIZONTAL_ALIGNMENT_LEFT, -1, 49, PAPER)
-	draw_string(font, Vector2(32, 242), "форсаж", HORIZONTAL_ALIGNMENT_LEFT, -1, 49, GOLD)
-	draw_string(font, Vector2(38, 280), "Пой, чтобы вести шарик по трассе.", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, MUTED)
-	draw_string(font, Vector2(38, 306), "Избегай стен и дойди до конца песни.", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, MUTED)
-	var center := Vector2(size.x * 0.32, size.y * 0.64)
-	var radius := minf(195.0, minf(size.x * 0.2, size.y * 0.25))
-	_draw_record(center, radius)
+	var layout := _menu_layout(size)
+	var radius: float = layout.radius
+	var center: Vector2 = layout.center
+	var buttons_x: float = layout.buttons_x
+	var button_y: float = layout.button_y
+	var button_width: float = layout.button_width
+	_sync_menu_layers(size)
 	if not tracks.is_empty():
-		_center_text(_ellipsize(str(tracks[selected_song].title), 37), Vector2(center.x, center.y + radius + 23), 13, MUTED)
-	var x := maxf(size.x * 0.61, center.x + radius + 42.0)
-	var w := minf(330.0, size.x - x - 36.0)
-	var y := size.y * 0.34
-	_button("play", Rect2(x, y, w, 52), "ИГРАТЬ", true)
-	_button("songs", Rect2(x, y + 68, w, 52), "ВЫБОР ПЕСНИ")
-	_button("settings", Rect2(x, y + 136, w, 52), "НАСТРОЙКИ")
-	_button("map_editor", Rect2(x, y + 204, w, 52), "СОЗДАТЬ КАРТУ")
-	_button("exit", Rect2(x, y + 272, w, 52), "ВЫХОД")
-	draw_string(font, Vector2(x, y + 350), "Песен в библиотеке: %d" % tracks.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, MUTED)
+		_center_text(_ellipsize(str(tracks[selected_song].title), 37), Vector2(center.x, center.y + radius + 56), 13, MUTED)
+	_button("play", Rect2(buttons_x, button_y, button_width, 52), "ИГРАТЬ", true)
+	_button("songs", Rect2(buttons_x, button_y + 68, button_width, 52), "ВЫБОР ПЕСНИ")
+	_button("settings", Rect2(buttons_x, button_y + 136, button_width, 52), "НАСТРОЙКИ")
+	_button("map_editor", Rect2(buttons_x, button_y + 204, button_width, 52), "СОЗДАТЬ КАРТУ")
+	_button("exit", Rect2(buttons_x, button_y + 272, button_width, 52), "ВЫХОД")
+	_canvas.draw_string(font, Vector2(buttons_x, button_y + 350), "Песен в библиотеке: %d" % tracks.size(), HORIZONTAL_ALIGNMENT_LEFT, button_width, 13, MUTED)
 
 
-func _draw_record(center: Vector2, radius: float) -> void:
-	draw_circle(center + Vector2(10, 14), radius, Color(0, 0, 0, 0.65))
-	draw_circle(center, radius, Color("08090b"))
-	draw_arc(center, radius - 4.0, 0.0, TAU, 200, Color("44444a"), 2.0, true)
-	for i in range(31):
-		var groove := radius - 13.0 - float(i) * 4.0
+func _draw_turntable(center: Vector2, radius: float) -> void:
+	# Совместимость: полная отрисовка вертушки (статика + лейбл).
+	_draw_turntable_static(center, radius)
+	_canvas.draw_set_transform(center + Vector2(-radius * 0.18, 0.0), menu_record_angle)
+	_draw_record_label((radius * 0.84 - 4.0) * 0.35, Vector2.ZERO)
+	_canvas.draw_set_transform(Vector2.ZERO)
+	_canvas.draw_circle(center, 4.0, BACKGROUND)
+
+
+func _draw_turntable_static(center: Vector2, radius: float) -> void:
+	# Стилизованный вид сверху: корпус, винил с бороздками и тонарм рисуются один раз
+	# статичным слоем; вращается только лейбл поворотом узла.
+	var deck := Rect2(center.x - radius * 1.38, center.y - radius * 1.12, radius * 2.76, radius * 2.24)
+	_canvas.draw_rect(Rect2(deck.position + Vector2(8.0, 15.0), deck.size), Color(0.0, 0.0, 0.0, 0.56), true, -1.0, 28.0)
+	_canvas.draw_rect(deck, Color("151827"), true, -1.0, 28.0)
+	_canvas.draw_rect(deck, Color("49506b"), false, 2.0, 28.0)
+	_canvas.draw_rect(Rect2(deck.position.x + 16.0, deck.position.y + 16.0, deck.size.x - 32.0, deck.size.y - 32.0), Color("1b1f31"), false, 1.0, 20.0)
+	var platter_center := center + Vector2(-radius * 0.18, 0.0)
+	var platter_radius := radius * 0.84
+	_canvas.draw_circle(platter_center, platter_radius + 12.0, Color("090b14"))
+	_canvas.draw_arc(platter_center, platter_radius + 9.0, 0.0, TAU, 96, Color("6d7590"), 2.0, true)
+	_canvas.draw_circle(platter_center, platter_radius + 3.0, Color("20243a"))
+	_draw_record_static(platter_center, platter_radius - 4.0)
+	var tonearm_pivot := center + Vector2(radius * 0.92, -radius * 0.73)
+	var tonearm_end := center + Vector2(radius * 0.60, radius * 0.56)
+	_canvas.draw_circle(tonearm_pivot + Vector2(2.0, 3.0), radius * 0.13, Color("080a11"))
+	_canvas.draw_circle(tonearm_pivot, radius * 0.13, Color("bbc2d8"))
+	_canvas.draw_circle(tonearm_pivot, radius * 0.075, Color("41475c"))
+	_canvas.draw_line(tonearm_pivot, tonearm_end, Color("080a11"), radius * 0.065, true)
+	_canvas.draw_line(tonearm_pivot, tonearm_end, Color("c4c9d9"), radius * 0.036, true)
+	_canvas.draw_line(tonearm_end, tonearm_end + Vector2(-radius * 0.09, radius * 0.05), CORAL, 4.0, true)
+	_canvas.draw_circle(tonearm_end, radius * 0.055, Color("353a4e"))
+	_canvas.draw_circle(tonearm_end, radius * 0.028, CYAN)
+	var control_center := center + Vector2(radius * 1.02, radius * 0.76)
+	_canvas.draw_circle(control_center, radius * 0.14, Color("0b0d16"))
+	_canvas.draw_circle(control_center, radius * 0.095, GOLD)
+	_canvas.draw_circle(control_center, radius * 0.045, Color("fff0bd"))
+	var power_indicator := center + Vector2(-radius * 1.04, radius * 0.76)
+	_canvas.draw_circle(power_indicator, 7.0, Color(CORAL.r, CORAL.g, CORAL.b, 0.14))
+	_canvas.draw_circle(power_indicator, 3.0, CORAL)
+	_center_text("33⅓ RPM", center + Vector2(radius * 0.92, radius * 0.28), 9, MUTED)
+	_canvas.draw_circle(platter_center, 4.0, BACKGROUND)
+
+
+func _draw_record_static(center: Vector2, radius: float) -> void:
+	_canvas.draw_circle(center + Vector2(8, 11), radius, Color(0, 0, 0, 0.72))
+	_canvas.draw_circle(center, radius, Color("08090f"))
+	_canvas.draw_arc(center, radius - 4.0, 0.0, TAU, 96, Color("62677a"), 2.0, true)
+	for i in range(16):
+		var groove := radius - 13.0 - float(i) * 7.5
 		if groove < radius * 0.39:
 			break
 		var shade := 0.11 + float(i % 3) * 0.018
-		draw_arc(center, groove, 0.0, TAU, 180, Color(shade, shade, shade + 0.015, 0.96), 1.0, true)
-	draw_arc(center, radius - 10.0, 0.0, TAU, 180, Color("59595f"), 1.0, true)
-	var label_radius := radius * 0.35
-	draw_circle(center, label_radius + 3.0, Color("b73843"))
-	draw_circle(center, label_radius, CORAL)
-	_center_text("ГОЛОСОВОЙ", center + Vector2(0, -22), 10, Color("4d171c"))
-	_center_text("♫", center + Vector2(0, 7), 27, PAPER)
-	_center_text("ФОРСАЖ", center + Vector2(0, 34), 10, Color("4d171c"))
-	draw_circle(center, 4.0, BACKGROUND)
+		_canvas.draw_arc(center, groove, 0.0, TAU, 72, Color(shade, shade, shade + 0.025, 0.96), 1.0, true)
+	_canvas.draw_arc(center, radius - 10.0, 0.0, TAU, 72, Color("777b8e"), 1.0, true)
+
+
+func _draw_record_label(label_radius: float, _offset: Vector2) -> void:
+	# Лейбл винила: рисуется в локальных координатах узла-лейбла, вращается узлом.
+	_canvas.draw_circle(Vector2.ZERO, label_radius + 3.0, Color("b73858"))
+	_canvas.draw_circle(Vector2.ZERO, label_radius, CORAL)
+	for i in range(12):
+		var angle := TAU * float(i) / 12.0
+		var mark_center := Vector2(cos(angle), sin(angle)) * label_radius * 0.74
+		_canvas.draw_circle(mark_center, maxf(1.5, label_radius * 0.05), Color("5f1d37"))
+	_canvas.draw_rect(Rect2(-label_radius * 0.08, -label_radius * 0.57, label_radius * 0.16, label_radius * 0.24), PAPER, true, -1.0, 2.0)
+	_canvas.draw_circle(Vector2.ZERO, label_radius * 0.18, Color("5f1d37"))
+	_canvas.draw_circle(Vector2.ZERO, 4.0, BACKGROUND)
 
 
 func _draw_songs(size: Vector2) -> void:
 	_header(size)
-	draw_string(font, Vector2(31, 103), "ВЫБОР ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
-	draw_string(font, Vector2(28, 153), "Твоя коллекция", HORIZONTAL_ALIGNMENT_LEFT, -1, 39, PAPER)
-	draw_string(font, Vector2(32, 182), "Песни и тексты синхронизируются по одинаковому имени файла.", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, MUTED)
+	_canvas.draw_string(font, Vector2(31, 103), "ВЫБОР ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
+	_canvas.draw_string(font, Vector2(28, 153), "Твоя коллекция", HORIZONTAL_ALIGNMENT_LEFT, -1, 39, PAPER)
+	_canvas.draw_string(font, Vector2(32, 182), "Песни и тексты синхронизируются по одинаковому имени файла.", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, MUTED)
 	_button("songs_back", Rect2(size.x - 155, 82, 125, 34), "В МЕНЮ")
 	var list := Rect2(25, 210, minf(465.0, size.x * 0.39), size.y - 242)
 	_panel(list)
-	draw_string(font, list.position + Vector2(18, 31), "ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, MUTED)
+	_canvas.draw_string(font, list.position + Vector2(18, 31), "ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, MUTED)
 	var row_h := 60.0
+	var song_groups := _song_group_indices()
 	var visible := maxi(1, int((list.size.y - 125.0) / row_h))
-	var start := clampi(scroll, 0, maxi(0, tracks.size() - visible))
-	for i in range(start, mini(tracks.size(), start + visible)):
-		var row := Rect2(list.position + Vector2(12, 48 + (i - start) * row_h), Vector2(list.size.x - 24, 52))
-		_panel(row, Color("24291e") if i == selected_song else PANEL_HOVER)
-		if i == selected_song:
-			draw_rect(row, Color("778e43"), false, 1.0, 8.0)
-		draw_circle(row.position + Vector2(26, 26), 17, [GOLD, Color("a182ff"), CORAL][i % 3])
+	var start := clampi(scroll, 0, maxi(0, song_groups.size() - visible))
+	for slot in range(start, mini(song_groups.size(), start + visible)):
+		var i: int = song_groups[slot]
+		var pair_key := _song_pair_key(str(tracks[i].title))
+		var group_selected := not tracks.is_empty() and pair_key == _song_pair_key(str(tracks[selected_song].title))
+		var row_track := _paired_song_index(i, playback_version)
+		if not _track_has_version(row_track, playback_version):
+			row_track = i
+		var row := Rect2(list.position + Vector2(12, 48 + (slot - start) * row_h), Vector2(list.size.x - 24, 52))
+		_panel(row, Color("24291e") if group_selected else PANEL_HOVER)
+		_canvas.draw_circle(row.position + Vector2(26, 26), 17, [GOLD, Color("a182ff"), CORAL][slot % 3])
 		_center_text("♫", row.position + Vector2(26, 26), 15, BACKGROUND)
-		draw_string(font, row.position + Vector2(52, 22), _ellipsize(str(tracks[i].title), 40), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 74, 13, PAPER)
-		var lyrics_badge := "LRC" if str(tracks[i].lyrics).get_extension().to_lower() == "lrc" else ("TXT" if not str(tracks[i].lyrics).is_empty() else "НЕТ ТЕКСТА")
-		draw_string(font, row.position + Vector2(52, 41), "%s  ·  %s" % [_clock(float(tracks[i].duration)), lyrics_badge], HORIZONTAL_ALIGNMENT_LEFT, -1, 10, MUTED)
+		_canvas.draw_string(font, row.position + Vector2(52, 22), _ellipsize(pair_key, 40), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 74, 13, PAPER)
+		var lyrics_badge := "LRC" if str(tracks[row_track].lyrics).get_extension().to_lower() == "lrc" else ("TXT" if not str(tracks[row_track].lyrics).is_empty() else "НЕТ ТЕКСТА")
+		var versions := ("ПЛЮС" if _track_has_version(_paired_song_index(i, "plus"), "plus") else "")
+		if _track_has_version(_paired_song_index(i, "minus"), "minus"):
+			versions += " · МИНУС" if not versions.is_empty() else "МИНУС"
+		_canvas.draw_string(font, row.position + Vector2(52, 41), "%s  ·  %s  ·  %s" % [_clock(float(tracks[row_track].duration)), lyrics_badge, versions], HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 60, 10, MUTED)
 		_add_hit("song_%d" % i, row)
 	_button("add_song", Rect2(list.position + Vector2(14, list.size.y - 57), Vector2(list.size.x - 28, 39)), "ОТКРЫТЬ ПАПКУ С ПЕСНЯМИ", true)
 	var preview := Rect2(list.end.x + 18, 210, size.x - list.end.x - 43, size.y - 242)
 	_panel(preview)
-	_draw_corridor(preview.grow(-1), true)
 	if tracks.is_empty():
 		_center_text("Добавь аудио и текст в папку:\n" + ProjectSettings.globalize_path(SONGS_DIR), preview.get_center(), 14, PAPER)
 	else:
 		_center_text("ВЫБРАННЫЙ ТРЕК", Vector2(preview.get_center().x, preview.position.y + 36), 11, MUTED)
-		_center_text(_ellipsize(str(tracks[selected_song].title), 37), preview.get_center(), 19, PAPER)
+		_center_text(_ellipsize(_map_group_key(str(tracks[selected_song].title)), 37), Vector2(preview.get_center().x, preview.position.y + 68.0), 19, PAPER)
+		var minus_index := _paired_song_index(selected_song, "minus")
+		var plus_index := _paired_song_index(selected_song, "plus")
+		var has_minus := _track_has_version(minus_index, "minus")
+		var has_plus := _track_has_version(plus_index, "plus")
+		var mode_y := preview.end.y - 118.0
+		var track_rect := Rect2(preview.position.x + 14.0, preview.position.y + 100.0, preview.size.x - 28.0, maxf(120.0, mode_y - preview.position.y - 146.0))
+		if not _draw_saved_map_preview(track_rect, selected_song):
+			_draw_corridor(track_rect, true)
+		_center_text("РЕЖИМ ВОСПРОИЗВЕДЕНИЯ", Vector2(preview.get_center().x, mode_y - 5.0), 11, MUTED)
+		var mode_w := 138.0
+		var mode_x := preview.get_center().x - mode_w - 6.0
+		_button("play_minus", Rect2(mode_x, mode_y + 12.0, mode_w, 36.0), "МИНУС" if has_minus else "МИНУС · НЕТ", playback_version == "minus")
+		_button("play_plus", Rect2(preview.get_center().x + 6.0, mode_y + 12.0, mode_w, 36.0), "ПЛЮС" if has_plus else "ПЛЮС · НЕТ", playback_version == "plus")
 		_button("start_selected", Rect2(preview.end.x - 153, preview.end.y - 56, 133, 39), "СТАРТ", true)
 
 
-func _draw_map_editor(size: Vector2) -> void:
-	_header(size)
+func _editor_layout(size: Vector2) -> Dictionary:
 	var margin := 32.0
 	var right := size.x - margin
 	var left_width := clampf(size.x * 0.30, 360.0, 500.0)
 	var gap := 16.0
 	var field_x := margin + left_width + gap
 	var field_width := right - field_x
-	var main_top := 128.0
-	var main_bottom := size.y - 248.0
-	var main_height := maxf(220.0, main_bottom - main_top)
+	var main_top := 130.0
+	var main_bottom := size.y - 260.0
+	var main_height := maxf(260.0, main_bottom - main_top)
 	var song_y := main_top + 2.0
 	var song_h := 30.0
 	var field_header := Rect2(field_x, song_y, field_width, 28.0)
 	var field := Rect2(field_x, field_header.end.y + 4.0, field_width, maxf(120.0, main_bottom - field_header.end.y - 4.0))
-	editor_field_rect = field
-	var timeline := Rect2(margin, size.y - 224.0, size.x - margin * 2.0, 18.0)
-	editor_timeline_rect = timeline
-	var controls_y := size.y - 145.0
+	var timeline := Rect2(margin, size.y - 220.0, size.x - margin * 2.0, 18.0)
+	var controls_y := size.y - 154.0
 	var obstacle_y := size.y - 50.0
 	var trim_y := size.y - 102.0
-
-	if not tracks.is_empty():
-		_center_text(_ellipsize(str(tracks[selected_song].title), 60), Vector2(size.x * 0.5, 83.0), 12, MUTED)
-	_center_text("РЕДАКТОР КАРТЫ", Vector2(size.x * 0.5, 105.0), 20, PAPER)
-
-	# Панель текста и строк занимает фиксированную колонку, чтобы ширина трассы оставалась удобной.
-	var left_panel := Rect2(margin, main_top, left_width, main_height)
-	_panel(left_panel, Color("101119"))
-	_button("editor_song_prev", Rect2(margin + 8.0, song_y, 30.0, song_h), "‹")
-	var song_name := str(tracks[selected_song].title) if not tracks.is_empty() else "Нет песен"
-	_button("editor_song_pick", Rect2(margin + 44.0, song_y, left_width - 88.0, song_h), "♪ " + _ellipsize(song_name, 46))
-	_button("editor_song_next", Rect2(margin + left_width - 38.0, song_y, 30.0, song_h), "›")
-	draw_string(font, Vector2(margin + 12.0, main_top + 70.0), "ТЕКСТ ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
-	var hint := "Вставь текст и отмечай строки под музыку"
-	draw_string(font, Vector2(margin + 12.0, main_top + 88.0), hint, HORIZONTAL_ALIGNMENT_LEFT, left_width - 24.0, 10, MUTED)
 	var text_y := main_top + 98.0
 	var text_h := clampf(main_height * 0.25, 78.0, 126.0)
-	editor_text_edit.position = Vector2(margin + 10.0, text_y)
-	editor_text_edit.size = Vector2(left_width - 20.0, text_h)
 	var list_y := text_y + text_h + 10.0
 	var actions_y := main_bottom - 38.0
-	var list_rect := Rect2(margin + 8.0, list_y, left_width - 16.0, maxf(76.0, actions_y - list_y - 8.0))
-	editor_list_rect = list_rect
-	_panel(list_rect, Color("0e0f16"))
-	var timed_count := 0
+	var list_rect := Rect2(margin + 8.0, list_y, left_width - 16.0, maxf(60.0, actions_y - list_y - 8.0))
+	var trim_bar := Rect2(margin, trim_y + 22.0, size.x - margin * 2.0, 12.0)
+	return {
+		"margin": margin, "right": right, "left_width": left_width, "gap": gap,
+		"field_x": field_x, "field_width": field_width, "main_top": main_top,
+		"main_bottom": main_bottom, "main_height": main_height, "song_y": song_y,
+		"song_h": song_h, "field_header": field_header, "field": field,
+		"timeline": timeline, "controls_y": controls_y, "obstacle_y": obstacle_y,
+		"trim_y": trim_y, "text_y": text_y, "text_h": text_h, "list_rect": list_rect,
+		"actions_y": actions_y, "trim_bar": trim_bar,
+	}
+
+
+func _editor_state_sig() -> String:
+	# Сигнатура статичных данных редактора: всё, от чего зависят слои трассы и таймлайна.
+	# Меняется только при правке карты/текста/выбора — не каждый кадр.
+	var parts := PackedStringArray()
+	parts.append("%d|%d|%d|%d|%d" % [_editor_data_version, editor_obstacles.size(), editor_lyrics.size(), editor_selected_obstacle, editor_lyric_line])
+	parts.append("%d|%d|%d" % [int(duration * 1000.0), int(editor_trim_start * 1000.0), int(editor_trim_end * 1000.0)])
+	parts.append("%d" % int(map_start_time * 1000.0))
+	for obstacle in editor_obstacles:
+		parts.append("%.6f:%.6f:%s:%.6f:%s" % [float(obstacle.time), float(obstacle.width), str(obstacle.side), float(obstacle.depth), str(obstacle.shape)])
 	for line in editor_lyrics:
-		if float(line.time) >= 0.0:
-			timed_count += 1
-	draw_string(font, list_rect.position + Vector2(10.0, 20.0), "%d / %d СТРОК" % [timed_count, editor_lyrics.size()], HORIZONTAL_ALIGNMENT_LEFT, 110.0, 10, MUTED)
-	_button("editor_line_minus", Rect2(list_rect.end.x - 170.0, list_rect.position.y + 4.0, 48.0, 22.0), "−0.1")
-	_button("editor_line_plus", Rect2(list_rect.end.x - 116.0, list_rect.position.y + 4.0, 48.0, 22.0), "+0.1")
-	_button("editor_line_clear", Rect2(list_rect.end.x - 62.0, list_rect.position.y + 4.0, 56.0, 22.0), "СБРОС")
+		parts.append("%d" % int(float(line.time) * 1000.0))
+	return "|".join(parts)
+
+
+func _bump_editor_data() -> void:
+	_editor_data_version += 1
+
+
+func _sync_editor_layers(force_redraw: bool) -> void:
+	# Раскладывает редактор на слои: трасса/сетка/выступы и статичный таймлайн
+	# перерисовываются только при изменении данных или размера, бегунок — только position.x.
+	if _editor_layer_corridor == null:
+		return
+	var size := get_viewport_rect().size
+	var layout := _editor_layout(size)
+	var field: Rect2 = layout.field
+	var timeline: Rect2 = layout.timeline
+	editor_field_rect = field
+	editor_timeline_rect = timeline
+	editor_trim_rect = layout.trim_bar
+	editor_list_rect = layout.list_rect
+	# Позиции Label-ов и поля ввода (лёгкие свойства, без перерисовки).
+	editor_text_edit.position = Vector2(layout.margin + 10.0, layout.text_y)
+	editor_text_edit.size = Vector2(layout.left_width - 20.0, layout.text_h)
+	editor_time_label.position = Vector2(layout.margin, timeline.position.y + 27.0)
+	editor_time_label.size = Vector2(size.x - layout.margin * 2.0, 24.0)
+	editor_lyric_preview_label.position = Vector2(layout.margin, timeline.position.y + 47.0)
+	editor_lyric_preview_label.size = Vector2(size.x - layout.margin * 2.0, 34.0)
+	var state_sig := _editor_state_sig()
+	var view_state_sig := "%.2f|%.2f|%s|%s" % [size.x, size.y, str(editor_song_picker), str(editor_playing)]
+	var corridor_sig := "%s|%s|%.6f|%d" % [state_sig, view_state_sig, _editor_view_time(), editor_selected_obstacle]
+	# Трасса обновляется по времени прослушивания, статичная часть — только по смене состояния.
+	if force_redraw or corridor_sig != _editor_layer_sig:
+		_editor_layer_sig = corridor_sig
+		_editor_layer_corridor.queue_redraw()
+	var static_sig := "%s|%s|%s|%d|%d" % [state_sig, view_state_sig, str(editor_import_picker), editor_lyric_line, _editor_data_version]
+	# Статичный слой (текст, списки, таймлайн) — при правке текста/строк/выбора/масштаба.
+	if force_redraw or static_sig != _editor_layer_static_sig:
+		_editor_layer_static_sig = static_sig
+		_editor_layer_static.queue_redraw()
+	var overlay_sig := "%s|%s|%s" % [static_sig, str(editor_import_picker), str(editor_lyric_line)]
+	# Оверлей (пикер песен/импорта, строка-подсказка) — только когда меняется его состояние.
+	if force_redraw or overlay_sig != _editor_layer_overlay_sig:
+		_editor_layer_overlay_sig = overlay_sig
+		_editor_layer_overlay.queue_redraw()
+	# Бегунок времени: каждый кадр двигаем только позицию, без перерисовки сетки и таймлайна.
+	var progress_x := timeline.position.x + timeline.size.x * clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
+	editor_playhead_line.position = Vector2(progress_x, timeline.position.y)
+	editor_playhead_line.visible = mode == "map_editor" and not editor_song_picker and not editor_import_picker
+
+
+func draw_editor_layer_corridor(canvas: CanvasItem) -> void:
+	# Слой трассы и выступов редактора: перерисовывается только при правке карты/масштабе.
+	if mode != "map_editor":
+		return
+	_canvas = canvas
+	_in_editor_layer = "corridor"
+	_editor_layer_hits.clear()
+	_panel(editor_field_rect, Color("0e0f16"))
+	_draw_editor_field_track(editor_field_rect.grow(-1.0))
+	# Хитбоксы выступов (клик по выступу в поле трассы).
+	if not editor_song_picker:
+		var field := editor_field_rect.grow(-1.0)
+		for obstacle_index in range(editor_obstacles.size()):
+			var hit_rect := _obstacle_screen_rect(field, editor_obstacles[obstacle_index])
+			if hit_rect.size.x > 0.0:
+				_add_hit("editor_obstacle_%d" % obstacle_index, hit_rect)
+	_in_editor_layer = ""
+	_canvas = self
+
+
+func draw_editor_layer_static(canvas: CanvasItem) -> void:
+	# Статичный слой: заголовок, панель текста, таймлайн-метки, контролы.
+	# Не перерисовывается, пока редактор играет — в это время меняется только бегунок.
+	if mode != "map_editor":
+		return
+	_canvas = canvas
+	_in_editor_layer = "static"
+	_editor_static_hits.clear()
+	var size := get_viewport_rect().size
+	var layout := _editor_layout(size)
+	_draw_editor_static(size, layout)
+	_in_editor_layer = ""
+	_canvas = self
+
+
+func draw_editor_layer_overlay(canvas: CanvasItem) -> void:
+	if mode != "map_editor":
+		return
+	_editor_overlay_hits.clear()
+	_canvas = canvas
+	_in_editor_layer = "overlay"
+	var size := get_viewport_rect().size
+	_draw_editor_overlay(size)
+	_in_editor_layer = ""
+	_canvas = self
+
+
+var _editor_view_time_cache := -1.0
+
+
+func _editor_view_time() -> float:
+	# Во время прослушивания двигаем трассу синхронно с аудио и бегунком.
+	if not editor_playing:
+		_editor_view_time_cache = elapsed
+		return elapsed
+	_editor_view_time_cache = elapsed
+	return elapsed
+
+
+func _draw_editor_field_track(field: Rect2) -> void:
+	# Трасса редактора: фон сцены, стекло, выступы и края рисуются из кэша,
+	# который зависит от данных карты, размера поля и времени превью.
+	# Во время прослушивания вид трассы не скроллится: двигается только бегунок.
+	var time_now := _editor_view_time()
+	var state_sig := _editor_state_sig()
+	var sig := "%s|%.2f|%.2f|%.2f|%.2f|%.6f" % [state_sig, field.position.x, field.position.y, field.size.x, field.size.y, time_now]
+	if sig == _editor_corridor_sig:
+		_draw_cached_editor_track(field)
+		return
+	_editor_corridor_sig = sig
+	_editor_corridor_rect = field
+	_editor_corridor_time = time_now
+	var ball_x := field.position.x + field.size.x * 0.24
+	var screen_speed := field.size.x / MAP_SCREEN_SECONDS
+	_build_track_cache(field, ball_x, screen_speed, time_now, true, _editor_corridor_top, _editor_corridor_bottom, _editor_corridor_track, _editor_corridor_top_smooth, _editor_corridor_bottom_smooth, _editor_corridor_wall_rects_top, _editor_corridor_wall_rects_bottom, _editor_finish_rects, true)
+	_draw_cached_editor_track(field)
+
+
+func _draw_cached_editor_track(field: Rect2) -> void:
+	_draw_stage_backdrop(field)
+	_canvas.draw_rect(field, TRACK_WALL_COLOR, true)
+	_track_fill_top = _editor_corridor_top_smooth
+	_track_fill_bottom = _editor_corridor_bottom_smooth
+	_draw_track_cached(field, _editor_corridor_track, _editor_corridor_top_smooth, _editor_corridor_bottom_smooth, _editor_corridor_wall_rects_top, _editor_corridor_wall_rects_bottom)
+	_draw_editor_finish(field)
+	if editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size():
+		var obstacle: Dictionary = editor_obstacles[editor_selected_obstacle]
+		var ball_x := field.position.x + field.size.x * 0.24
+		var screen_speed := field.size.x / MAP_SCREEN_SECONDS
+		var marker_time := float(obstacle.time) + float(obstacle.width) * 0.5
+		var marker_x := ball_x + (marker_time - elapsed) * screen_speed
+		var marker_y := field.position.y + (0.04 if obstacle.side == "top" else 0.96) * field.size.y
+		_canvas.draw_circle(Vector2(marker_x, marker_y), 7.0, Color("15161e"), true)
+		_canvas.draw_arc(Vector2(marker_x, marker_y), 7.0, 0.0, TAU, 24, GOLD, 2.0, true)
+	var ball_radius := clampf(field.size.y * 0.043, 20.0, 32.0)
+	var ball_center_y := clampf(field.position.y + 0.5 * field.size.y, field.position.y + ball_radius, field.end.y - ball_radius)
+	_draw_ball(Vector2(field.position.x + field.size.x * 0.24, ball_center_y), ball_radius)
+
+
+func _draw_editor_finish(field: Rect2) -> void:
+	var ball_x := field.position.x + field.size.x * 0.24
+	var screen_speed := field.size.x / MAP_SCREEN_SECONDS
+	var finish_time := editor_trim_end
+	var finish_x := ball_x + (finish_time - elapsed) * screen_speed
+	if finish_x + 22.0 < field.position.x or finish_x - 22.0 > field.end.x:
+		return
+	_canvas.draw_rect(Rect2(finish_x - 4.0, field.position.y, 8.0, field.size.y), Color("f4c84e"), true)
+	var cell := 12.0
+	var rows := maxi(1, int(ceil(field.size.y / cell)))
+	for row in range(rows):
+		var left_y := field.position.y + float(row) * cell
+		var left_h := minf(cell, field.end.y - left_y)
+		_canvas.draw_rect(Rect2(finish_x - 22.0, left_y, 18.0, left_h), Color("f5f3ec") if row % 2 == 0 else Color("1a1b22"), true)
+		_canvas.draw_rect(Rect2(finish_x + 4.0, left_y, 18.0, left_h), Color("1a1b22") if row % 2 == 0 else Color("f5f3ec"), true)
+	_canvas.draw_line(Vector2(finish_x - 22.0, field.position.y), Vector2(finish_x - 22.0, field.end.y), Color("f4c84e"), 2.0)
+	_canvas.draw_line(Vector2(finish_x + 22.0, field.position.y), Vector2(finish_x + 22.0, field.end.y), Color("f4c84e"), 2.0)
+
+
+func _draw_editor_chrome(size: Vector2) -> void:
+	# Хитбоксы и поле ввода основного экрана редактора (перерисовывается в _draw).
+	_header(size)
+	var layout := _editor_layout(size)
+	_editor_sync_hits(size, layout)
+	var toolbar_items := [
+		["editor_export", "ЭКСПОРТ", 82.0],
+		["editor_import", "ИМПОРТ", 78.0],
+		["editor_open_maps_folder", "ПАПКА", 66.0],
+		["editor_save", "СОХРАНИТЬ", 94.0],
+		["editor_test", "ТЕСТ", 58.0],
+	]
+	var field_header: Rect2 = layout.field_header
+	var toolbar_right := field_header.end.x - 6.0
+	var toolbar_y := field_header.position.y - 2.0
+	var toolbar_h := 24.0
+	for item in toolbar_items:
+		var item_width: float = item[2]
+		toolbar_right -= item_width
+		_add_hit(str(item[0]), Rect2(toolbar_right, toolbar_y, item_width, toolbar_h))
+		toolbar_right -= 4.0
+	var margin: float = layout.margin
+	var right: float = layout.right
+	var controls_y: float = layout.controls_y
+	_add_hit("editor_back", Rect2(margin, controls_y, 76.0, 34.0))
+	_add_hit("editor_seek_back", Rect2(margin + 82.0, controls_y, 58.0, 34.0))
+	_add_hit("editor_play", Rect2(margin + 146.0, controls_y, 100.0, 34.0))
+	_add_hit("editor_seek_forward", Rect2(margin + 252.0, controls_y, 58.0, 34.0))
+	var start_clock := _clock_ms(map_start_time)
+	var start_w := _text_width(start_clock, 12)
+	var start_group_w := 26.0 + 6.0 + start_w + 6.0 + 26.0 + 6.0 + 116.0 + 6.0 + 60.0
+	var start_group_x := maxf(margin + 316.0, right - start_group_w)
+	_add_hit("editor_start_minus", Rect2(start_group_x, controls_y + 3.0, 26.0, 28.0))
+	_add_hit("editor_start_plus", Rect2(start_group_x + 38.0 + start_w, controls_y + 3.0, 26.0, 28.0))
+	var start_here_x := start_group_x + 70.0 + start_w
+	_add_hit("editor_start_here", Rect2(start_here_x, controls_y + 3.0, 116.0, 28.0))
+	_add_hit("editor_start_clear", Rect2(start_here_x + 122.0, controls_y + 3.0, 60.0, 28.0))
+	_add_hit("editor_trim_timeline", (layout.trim_bar as Rect2).grow(5.0))
+	var obstacle_y: float = layout.obstacle_y
+	_add_hit("editor_add", Rect2(margin + 6.0, obstacle_y, 138.0, 34.0))
+	_add_hit("editor_remove", Rect2(margin + 150.0, obstacle_y, 158.0, 34.0))
+	_add_hit("editor_side", Rect2(margin + 314.0, obstacle_y, 88.0, 34.0))
+	_add_hit("editor_shape", Rect2(margin + 408.0, obstacle_y, 132.0, 34.0))
+	var params_x := right - 224.0
+	_add_hit("editor_obs_width_minus", Rect2(params_x, obstacle_y, 24.0, 34.0))
+	_add_hit("editor_obs_width_plus", Rect2(params_x + 84.0, obstacle_y, 24.0, 34.0))
+	_add_hit("editor_obs_depth_minus", Rect2(params_x + 116.0, obstacle_y, 24.0, 34.0))
+	_add_hit("editor_obs_depth_plus", Rect2(params_x + 200.0, obstacle_y, 24.0, 34.0))
+
+
+func _editor_sync_hits(size: Vector2, layout: Dictionary) -> void:
+	var margin: float = layout.margin
+	var left_width: float = layout.left_width
+	var song_y: float = layout.song_y
+	var song_h: float = layout.song_h
+	var list_rect: Rect2 = layout.list_rect
+	var actions_y: float = layout.actions_y
+	var lyric_w := (left_width - 24.0) / 2.0
+	_add_hit("editor_song_prev", Rect2(margin + 8.0, song_y, 30.0, song_h))
+	_add_hit("editor_song_pick", Rect2(margin + 44.0, song_y, left_width - 88.0, song_h))
+	_add_hit("editor_song_next", Rect2(margin + left_width - 38.0, song_y, 30.0, song_h))
+	_add_hit("editor_line_minus", Rect2(list_rect.end.x - 170.0, list_rect.position.y + 4.0, 48.0, 22.0))
+	_add_hit("editor_line_plus", Rect2(list_rect.end.x - 116.0, list_rect.position.y + 4.0, 48.0, 22.0))
+	_add_hit("editor_line_clear", Rect2(list_rect.end.x - 62.0, list_rect.position.y + 4.0, 56.0, 22.0))
 	var row_h := 26.0
 	var list_top := list_rect.position.y + 31.0
 	var visible := maxi(1, int((list_rect.size.y - 36.0) / row_h))
@@ -478,37 +1214,91 @@ func _draw_map_editor(size: Vector2) -> void:
 		editor_lyric_line = 0
 	if editor_lyric_line >= editor_lyrics.size():
 		editor_lyric_line = maxi(0, editor_lyrics.size() - 1)
-	if editor_lyric_line < editor_list_scroll:
-		editor_list_scroll = editor_lyric_line
-	elif editor_lyric_line >= editor_list_scroll + visible:
-		editor_list_scroll = editor_lyric_line - visible + 1
+	if not editor_list_manual_scroll:
+		if editor_lyric_line < editor_list_scroll:
+			editor_list_scroll = editor_lyric_line
+		elif editor_lyric_line >= editor_list_scroll + visible:
+			editor_list_scroll = editor_lyric_line - visible + 1
 	editor_list_scroll = clampi(editor_list_scroll, 0, maxi(0, editor_lyrics.size() - visible))
+	for row_index in range(editor_list_scroll, mini(editor_lyrics.size(), editor_list_scroll + visible)):
+		var row := Rect2(list_rect.position.x + 5.0, list_top + float(row_index - editor_list_scroll) * row_h, list_rect.size.x - 10.0, row_h - 2.0)
+		_add_hit("editor_line_%d" % row_index, row)
+	_add_hit("editor_add_lyric", Rect2(margin + 8.0, actions_y, lyric_w, 32.0))
+	_add_hit("editor_save_lyrics", Rect2(margin + 16.0 + lyric_w, actions_y, lyric_w, 32.0))
+	var timeline: Rect2 = layout.timeline
+	for obstacle_index in range(editor_obstacles.size()):
+		var obstacle: Dictionary = editor_obstacles[obstacle_index]
+		var fraction := clampf(float(obstacle.time) / maxf(duration, 1.0), 0.0, 1.0)
+		var marker_x := timeline.position.x + timeline.size.x * fraction
+		_add_hit("editor_obstacle_marker_%d" % obstacle_index, Rect2(marker_x - 7.0, timeline.position.y - 5.0, 14.0, timeline.size.y + 10.0))
+	_add_hit("editor_timeline", timeline.grow(8.0))
+
+
+func _draw_editor_static(size: Vector2, layout: Dictionary) -> void:
+	_header(size)
+	var margin: float = layout.margin
+	var right: float = layout.right
+	var left_width: float = layout.left_width
+	var main_top: float = layout.main_top
+	var main_bottom: float = layout.main_bottom
+	var main_height: float = layout.main_height
+	var song_y: float = layout.song_y
+	var song_h: float = layout.song_h
+	var field_header: Rect2 = layout.field_header
+	var field: Rect2 = layout.field
+	var timeline: Rect2 = layout.timeline
+	var controls_y: float = layout.controls_y
+	var obstacle_y: float = layout.obstacle_y
+	var trim_y: float = layout.trim_y
+	var list_rect: Rect2 = layout.list_rect
+	var actions_y: float = layout.actions_y
+	var trim_bar: Rect2 = layout.trim_bar
+	if not tracks.is_empty():
+		_center_text(_ellipsize(str(tracks[selected_song].title), 60), Vector2(size.x * 0.5, 83.0), 12, MUTED)
+	_center_text("РЕДАКТОР КАРТЫ", Vector2(size.x * 0.5, 105.0), 20, PAPER)
+	var left_panel := Rect2(margin, main_top, left_width, main_height)
+	_panel(left_panel, Color("101119"))
+	_button("editor_song_prev", Rect2(margin + 8.0, song_y, 30.0, song_h), "‹")
+	var song_name := str(tracks[selected_song].title) if not tracks.is_empty() else "Нет песен"
+	_button("editor_song_pick", Rect2(margin + 44.0, song_y, left_width - 88.0, song_h), "♪ " + _ellipsize(song_name, 46))
+	_button("editor_song_next", Rect2(margin + left_width - 38.0, song_y, 30.0, song_h), "›")
+	_canvas.draw_string(font, Vector2(margin + 12.0, main_top + 70.0), "ТЕКСТ ПЕСНИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
+	_canvas.draw_string(font, Vector2(margin + 12.0, main_top + 88.0), "Вставь текст и отмечай строки под музыку", HORIZONTAL_ALIGNMENT_LEFT, left_width - 24.0, 10, MUTED)
+	_panel(list_rect, Color("0e0f16"))
+	var timed_count := 0
+	for line in editor_lyrics:
+		if float(line.time) >= 0.0:
+			timed_count += 1
+	_canvas.draw_string(font, list_rect.position + Vector2(10.0, 20.0), "%d / %d СТРОК" % [timed_count, editor_lyrics.size()], HORIZONTAL_ALIGNMENT_LEFT, 110.0, 10, MUTED)
+	_button("editor_line_minus", Rect2(list_rect.end.x - 170.0, list_rect.position.y + 4.0, 48.0, 22.0), "−0.1")
+	_button("editor_line_plus", Rect2(list_rect.end.x - 116.0, list_rect.position.y + 4.0, 48.0, 22.0), "+0.1")
+	_button("editor_line_clear", Rect2(list_rect.end.x - 62.0, list_rect.position.y + 4.0, 56.0, 22.0), "СБРОС")
+	var row_h := 26.0
+	var list_top := list_rect.position.y + 31.0
+	var visible := maxi(1, int((list_rect.size.y - 36.0) / row_h))
 	if editor_lyrics.is_empty():
 		_center_text("Вставь текст песни выше", Vector2(list_rect.get_center().x, list_top + 24.0), 11, MUTED)
 	else:
+		var mouse := get_local_mouse_position()
 		for row_index in range(editor_list_scroll, mini(editor_lyrics.size(), editor_list_scroll + visible)):
 			var line: Dictionary = editor_lyrics[row_index]
 			var row := Rect2(list_rect.position.x + 5.0, list_top + float(row_index - editor_list_scroll) * row_h, list_rect.size.x - 10.0, row_h - 2.0)
 			var selected := row_index == editor_lyric_line
 			if selected:
-				draw_rect(row, Color("24291e"), true)
-				draw_rect(row, Color("778e43"), false, 1.0)
-			elif row.has_point(get_local_mouse_position()):
-				draw_rect(row, Color(1, 1, 1, 0.05), true)
+				_canvas.draw_rect(row, Color("24291e"), true)
+				_canvas.draw_rect(row, Color("778e43"), false, 1.0)
+			elif row.has_point(mouse):
+				_canvas.draw_rect(row, Color(1, 1, 1, 0.05), true)
 			var stamp := _clock_ms(float(line.time)) if float(line.time) >= 0.0 else "без времени"
-			draw_string(font, row.position + Vector2(7.0, 16.0), stamp, HORIZONTAL_ALIGNMENT_LEFT, 82.0, 10, GOLD if float(line.time) >= 0.0 else MUTED)
-			draw_string(font, row.position + Vector2(91.0, 16.0), _ellipsize(str(line.text), 48), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 98.0, 11, PAPER if selected else Color("d7d5cf"))
-			_add_hit("editor_line_%d" % row_index, row)
-	var lyric_w := (left_width - 24.0) / 3.0
+			_canvas.draw_string(font, row.position + Vector2(7.0, 16.0), stamp, HORIZONTAL_ALIGNMENT_LEFT, 82.0, 10, GOLD if float(line.time) >= 0.0 else MUTED)
+			_canvas.draw_string(font, row.position + Vector2(91.0, 16.0), _ellipsize(str(line.text), 48), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 98.0, 11, PAPER if selected else Color("d7d5cf"))
+	var lyric_w := (left_width - 24.0) / 2.0
 	_button("editor_add_lyric", Rect2(margin + 8.0, actions_y, lyric_w, 32.0), "ОТМЕТИТЬ", true)
-	_button("editor_distribute_lyrics", Rect2(margin + 12.0 + lyric_w, actions_y, lyric_w, 32.0), "РАСПРЕДЕЛИТЬ")
-	_button("editor_save_lyrics", Rect2(margin + 16.0 + lyric_w * 2.0, actions_y, lyric_w, 32.0), "СОХРАНИТЬ ТЕКСТ")
-
-	# Заголовок трассы объединяет подсказку и частые действия, не перекрывая само поле.
-	draw_rect(field_header, Color("0e0f16"), true, -1.0, 7.0)
-	draw_rect(field_header, BORDER, false, 1.0, 7.0)
+	_button("editor_save_lyrics", Rect2(margin + 16.0 + lyric_w, actions_y, lyric_w, 32.0), "СОХРАНИТЬ ТЕКСТ")
+	_canvas.draw_rect(field_header, Color("0e0f16"), true, -1.0, 7.0)
+	_canvas.draw_rect(field_header, BORDER, false, 1.0, 7.0)
 	var toolbar_right := field_header.end.x - 6.0
-	var toolbar_y := field_header.position.y + 2.0
+	var toolbar_y := field_header.position.y - 2.0
 	var toolbar_h := 24.0
 	var toolbar_items := [
 		["editor_export", "ЭКСПОРТ", 82.0],
@@ -523,84 +1313,48 @@ func _draw_map_editor(size: Vector2) -> void:
 		_button(str(item[0]), Rect2(toolbar_right, toolbar_y, item_width, toolbar_h), str(item[1]), str(item[0]) == "editor_save")
 		toolbar_right -= 4.0
 	var obstacle_count := "%d ВЫСТУПОВ" % editor_obstacles.size()
-	draw_string(font, Vector2(field_header.position.x + 10.0, field_header.position.y + 18.0), obstacle_count, HORIZONTAL_ALIGNMENT_LEFT, maxf(70.0, toolbar_right - field_header.position.x - 18.0), 10, GOLD if not editor_obstacles.is_empty() else MUTED)
-	_panel(field, Color("0e0f16"))
-	_draw_corridor(field.grow(-1.0), true)
+	_canvas.draw_string(font, Vector2(field_header.position.x + 10.0, field_header.position.y + 18.0), obstacle_count, HORIZONTAL_ALIGNMENT_LEFT, maxf(70.0, toolbar_right - field_header.position.x - 18.0), 10, GOLD if not editor_obstacles.is_empty() else MUTED)
 	var selected_obstacle := editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size()
-
-	# Метки песни и выступов читаются независимо друг от друга на общей шкале.
-	draw_rect(timeline, Color("30313b"), true, -1.0, 7.0)
+	_canvas.draw_rect(timeline, Color("30313b"), true, -1.0, 7.0)
 	for obstacle_index in range(editor_obstacles.size()):
 		var obstacle: Dictionary = editor_obstacles[obstacle_index]
 		var fraction := clampf(float(obstacle.time) / maxf(duration, 1.0), 0.0, 1.0)
 		var marker_x := timeline.position.x + timeline.size.x * fraction
 		var obstacle_selected := obstacle_index == editor_selected_obstacle
-		draw_rect(Rect2(marker_x - 2.0, timeline.position.y - 3.0, 4.0, timeline.size.y + 6.0), PAPER if obstacle_selected else GOLD, true)
-		_add_hit("editor_obstacle_marker_%d" % obstacle_index, Rect2(marker_x - 7.0, timeline.position.y - 5.0, 14.0, timeline.size.y + 10.0))
+		_canvas.draw_rect(Rect2(marker_x - 2.0, timeline.position.y - 3.0, 4.0, timeline.size.y + 6.0), CORAL if obstacle_selected else GOLD, true)
 	for line in editor_lyrics:
 		if float(line.time) < 0.0:
 			continue
 		var lyric_x := timeline.position.x + timeline.size.x * clampf(float(line.time) / maxf(duration, 1.0), 0.0, 1.0)
-		draw_circle(Vector2(lyric_x, timeline.get_center().y), 4.0, CORAL)
-	var progress_x := timeline.position.x + timeline.size.x * clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
-	draw_line(Vector2(progress_x, timeline.position.y - 5.0), Vector2(progress_x, timeline.end.y + 5.0), Color("ffffff"), 2.0)
+		_canvas.draw_circle(Vector2(lyric_x, timeline.get_center().y), 4.0, CORAL)
 	var start_x := timeline.position.x + timeline.size.x * clampf(map_start_time / maxf(duration, 1.0), 0.0, 1.0)
-	draw_line(Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x, timeline.end.y + 7.0), Color("6fd36f"), 3.0)
-	draw_colored_polygon(PackedVector2Array([Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x + 12.0, timeline.position.y - 3.0), Vector2(start_x, timeline.position.y + 1.0)]), Color("6fd36f"))
-	_add_hit("editor_timeline", timeline.grow(8.0))
+	_canvas.draw_line(Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x, timeline.end.y + 7.0), Color("6fd36f"), 3.0)
+	_canvas.draw_colored_polygon(PackedVector2Array([Vector2(start_x, timeline.position.y - 7.0), Vector2(start_x + 12.0, timeline.position.y - 3.0), Vector2(start_x, timeline.position.y + 1.0)]), Color("6fd36f"))
 	_center_text("ОТРЕЗОК %s — %s" % [_clock_ms(editor_trim_start), _clock_ms(editor_trim_end)], Vector2(size.x * 0.5, timeline.position.y - 16.0), 12, GOLD)
-	_center_text("ВРЕМЯ %s / %s" % [_clock(elapsed), _clock(duration)], Vector2(size.x * 0.5, size.y - 192.0), 14, MUTED)
-	if not editor_import_picker:
-		var preview_line := _lyric_now()
-		if preview_line.is_empty() and not editor_lyrics.is_empty() and editor_lyric_line >= 0 and editor_lyric_line < editor_lyrics.size():
-			var selected_line: Dictionary = editor_lyrics[editor_lyric_line]
-			var selected_stamp := _clock_ms(float(selected_line.time)) if float(selected_line.time) >= 0.0 else "без времени"
-			preview_line = "ВЫБРАНО [%s] %s" % [selected_stamp, str(selected_line.text)]
-		if preview_line.is_empty():
-			preview_line = "Добавь текст песни в левую панель"
-		var preview_font_size := 19
-		var preview_max_width := size.x - margin * 2.0
-		while preview_font_size > 12 and font.get_string_size(preview_line, HORIZONTAL_ALIGNMENT_LEFT, -1, preview_font_size).x > preview_max_width:
-			preview_font_size -= 1
-		var preview_text := preview_line
-		if preview_font_size <= 12:
-			var char_w := font.get_string_size("М", HORIZONTAL_ALIGNMENT_LEFT, -1, preview_font_size).x + 0.5
-			preview_text = _ellipsize(preview_line, maxi(10, int(preview_max_width / char_w)))
-		_center_text(preview_text, Vector2(size.x * 0.5, size.y - 163.0), preview_font_size, GOLD if not editor_lyrics.is_empty() else MUTED)
-
-	# Верхняя строка дока — прослушивание и точная установка старта заезда.
-	_button("editor_back", Rect2(margin, controls_y, 86.0, 34.0), "НАЗАД")
-	_button("editor_seek_back", Rect2(margin + 92.0, controls_y, 62.0, 34.0), "−5 СЕК")
-	_button("editor_play", Rect2(margin + 160.0, controls_y, 112.0, 34.0), "СТОП" if editor_playing else "СЛУШАТЬ", true)
-	_button("editor_seek_forward", Rect2(margin + 278.0, controls_y, 62.0, 34.0), "+5 СЕК")
+	_update_editor_time_label()
+	_button("editor_back", Rect2(margin, controls_y, 76.0, 34.0), "НАЗАД")
+	_button("editor_seek_back", Rect2(margin + 82.0, controls_y, 58.0, 34.0), "−5 СЕК")
+	_button("editor_play", Rect2(margin + 146.0, controls_y, 100.0, 34.0), "СТОП" if editor_playing else "СЛУШАТЬ", true)
+	_button("editor_seek_forward", Rect2(margin + 252.0, controls_y, 58.0, 34.0), "+5 СЕК")
 	var start_clock := _clock_ms(map_start_time)
-	var start_w := font.get_string_size(start_clock, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
-	var start_group_w := 28.0 + 8.0 + start_w + 8.0 + 28.0 + 8.0 + 132.0 + 6.0 + 68.0
-	var start_group_x := right - start_group_w
-	draw_string(font, Vector2(start_group_x, controls_y - 4.0), "СТАРТ ЗАЕЗДА", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, MUTED)
-	_button("editor_start_minus", Rect2(start_group_x, controls_y + 3.0, 28.0, 28.0), "−1")
-	_center_text(start_clock, Vector2(start_group_x + 36.0 + start_w * 0.5, controls_y + 17.0), 12, GOLD)
-	_button("editor_start_plus", Rect2(start_group_x + 44.0 + start_w, controls_y + 3.0, 28.0, 28.0), "+1")
-	var start_here_x := start_group_x + 80.0 + start_w
-	_button("editor_start_here", Rect2(start_here_x, controls_y + 3.0, 132.0, 28.0), "С ТЕКУЩЕГО")
-	_button("editor_start_clear", Rect2(start_here_x + 138.0, controls_y + 3.0, 68.0, 28.0), "С НУЛЯ")
-
-	# Отрезок исходной песни ограничивает аудио разметки, не меняя длительность карты.
+	var start_w := _text_width(start_clock, 12)
+	var start_group_w := 26.0 + 6.0 + start_w + 6.0 + 26.0 + 6.0 + 116.0 + 6.0 + 60.0
+	var start_group_x := maxf(margin + 316.0, right - start_group_w)
+	_canvas.draw_string(font, Vector2(start_group_x, controls_y - 4.0), "СТАРТ ЗАЕЗДА", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, MUTED)
+	_button("editor_start_minus", Rect2(start_group_x, controls_y + 3.0, 26.0, 28.0), "−1")
+	_center_text(start_clock, Vector2(start_group_x + 32.0 + start_w * 0.5, controls_y + 17.0), 12, GOLD)
+	_button("editor_start_plus", Rect2(start_group_x + 38.0 + start_w, controls_y + 3.0, 26.0, 28.0), "+1")
+	var start_here_x := start_group_x + 70.0 + start_w
+	_button("editor_start_here", Rect2(start_here_x, controls_y + 3.0, 116.0, 28.0), "С ТЕКУЩЕГО")
+	_button("editor_start_clear", Rect2(start_here_x + 122.0, controls_y + 3.0, 60.0, 28.0), "С НУЛЯ")
 	var trim_label := "ОБРЕЗКА ПЕСНИ · ПЛЮС · %s — %s" % [_clock_ms(editor_trim_start), _clock_ms(editor_trim_end)]
-	draw_string(font, Vector2(margin + 6.0, trim_y + 14.0), trim_label, HORIZONTAL_ALIGNMENT_LEFT, 500.0, 9, MUTED)
-	_button("editor_trim_mark_start", Rect2(right - 294.0, trim_y - 2.0, 142.0, 24.0), "НАЧАЛО = ТЕКУЩЕЕ")
-	_button("editor_trim_mark_end", Rect2(right - 146.0, trim_y - 2.0, 142.0, 24.0), "КОНЕЦ = ТЕКУЩЕЕ")
-	var trim_bar := Rect2(margin, trim_y + 22.0, size.x - margin * 2.0, 12.0)
-	editor_trim_rect = trim_bar
-	draw_rect(trim_bar, Color("30313b"), true, -1.0, 6.0)
+	_canvas.draw_string(font, Vector2(margin + 6.0, trim_y + 14.0), trim_label, HORIZONTAL_ALIGNMENT_LEFT, 500.0, 9, MUTED)
+	_canvas.draw_rect(trim_bar, Color("30313b"), true, -1.0, 6.0)
 	var trim_start_x := trim_bar.position.x + trim_bar.size.x * clampf(editor_trim_start / maxf(duration, 1.0), 0.0, 1.0)
 	var trim_end_x := trim_bar.position.x + trim_bar.size.x * clampf(editor_trim_end / maxf(duration, 1.0), 0.0, 1.0)
-	draw_rect(Rect2(trim_start_x, trim_bar.position.y, maxf(2.0, trim_end_x - trim_start_x), trim_bar.size.y), Color("8b7130"), true)
-	draw_line(Vector2(trim_start_x, trim_bar.position.y - 4.0), Vector2(trim_start_x, trim_bar.end.y + 4.0), GOLD, 3.0)
-	draw_line(Vector2(trim_end_x, trim_bar.position.y - 4.0), Vector2(trim_end_x, trim_bar.end.y + 4.0), GOLD, 3.0)
-	_add_hit("editor_trim_timeline", trim_bar.grow(5.0))
-
-	# Нижняя строка держит создание и настройку выступа в одном месте.
+	_canvas.draw_rect(Rect2(trim_start_x, trim_bar.position.y, maxf(2.0, trim_end_x - trim_start_x), trim_bar.size.y), Color("8b7130"), true)
+	_canvas.draw_line(Vector2(trim_start_x, trim_bar.position.y - 4.0), Vector2(trim_start_x, trim_bar.end.y + 4.0), GOLD, 3.0)
+	_canvas.draw_line(Vector2(trim_end_x, trim_bar.position.y - 4.0), Vector2(trim_end_x, trim_bar.end.y + 4.0), GOLD, 3.0)
 	var shown_side := editor_side
 	var shown_shape := editor_shape
 	var shown_width := float(editor_obstacle_width)
@@ -612,14 +1366,14 @@ func _draw_map_editor(size: Vector2) -> void:
 		shown_side = str(selected_data.side)
 		shown_shape = str(selected_data.shape)
 	var obstacle_bar := Rect2(margin, obstacle_y - 4.0, size.x - margin * 2.0, 44.0)
-	draw_rect(obstacle_bar, Color("0e0f16"), true, -1.0, 9.0)
-	draw_rect(obstacle_bar, BORDER, false, 1.0, 9.0)
+	_canvas.draw_rect(obstacle_bar, Color("0e0f16"), true, -1.0, 9.0)
+	_canvas.draw_rect(obstacle_bar, BORDER, false, 1.0, 9.0)
 	_button("editor_add", Rect2(margin + 6.0, obstacle_y, 138.0, 34.0), "ДОБАВИТЬ ВЫСТУП", true)
 	_button("editor_remove", Rect2(margin + 150.0, obstacle_y, 158.0, 34.0), "УДАЛИТЬ ВЫБРАННЫЙ" if selected_obstacle else "УДАЛИТЬ ПОСЛЕДНИЙ")
 	_button("editor_side", Rect2(margin + 314.0, obstacle_y, 88.0, 34.0), "СВЕРХУ" if shown_side == "top" else "СНИЗУ")
 	_button("editor_shape", Rect2(margin + 408.0, obstacle_y, 132.0, 34.0), _shape_label(shown_shape))
 	var params_x := right - 224.0
-	draw_line(Vector2(params_x - 10.0, obstacle_y + 5.0), Vector2(params_x - 10.0, obstacle_y + 30.0), BORDER, 1.0)
+	_canvas.draw_line(Vector2(params_x - 10.0, obstacle_y + 5.0), Vector2(params_x - 10.0, obstacle_y + 30.0), BORDER, 1.0)
 	_button("editor_obs_width_minus", Rect2(params_x, obstacle_y, 24.0, 34.0), "−")
 	_center_text("%.1f с" % shown_width, Vector2(params_x + 54.0, obstacle_y + 17.0), 11, GOLD)
 	_button("editor_obs_width_plus", Rect2(params_x + 84.0, obstacle_y, 24.0, 34.0), "+")
@@ -627,28 +1381,61 @@ func _draw_map_editor(size: Vector2) -> void:
 	_center_text("%d%%" % roundi(shown_depth * 100.0), Vector2(params_x + 170.0, obstacle_y + 17.0), 11, GOLD)
 	_button("editor_obs_depth_plus", Rect2(params_x + 200.0, obstacle_y, 24.0, 34.0), "+")
 
-	if not editor_song_picker:
-		for obstacle_index in range(editor_obstacles.size()):
-			var hit_rect := _obstacle_screen_rect(field.grow(-1.0), editor_obstacles[obstacle_index])
-			if hit_rect.size.x > 0.0:
-				_add_hit("editor_obstacle_%d" % obstacle_index, hit_rect)
+
+func _draw_editor_overlay(size: Vector2) -> void:
+	if not editor_import_picker:
+		_update_editor_lyric_readout()
+		editor_lyric_preview_label.visible = true
+	else:
+		editor_lyric_preview_label.visible = false
 	if editor_song_picker:
 		_draw_editor_song_picker(size)
-		for key in hitboxes.keys():
-			var hit_id := str(key)
-			if not hit_id.begins_with("editor_song_") and not hit_id.begins_with("editor_pick_song_"):
-				hitboxes.erase(key)
 	elif editor_import_picker:
 		_draw_editor_import_picker(size)
-		for key in hitboxes.keys():
-			var hit_id := str(key)
-			if not hit_id.begins_with("editor_import_"):
-				hitboxes.erase(key)
+
+
+func _draw_map_editor(size: Vector2) -> void:
+	# Совместимость: полная отрисовка редактора одним проходом (используется только тестами).
+	_canvas = self
+	_draw_editor_chrome(size)
+	_draw_editor_static(size, _editor_layout(size))
+	draw_editor_layer_corridor(self)
+
+
+func _update_editor_lyric_readout() -> void:
+	if editor_lyric_preview_label == null:
+		return
+	var preview_line := _lyric_now()
+	if preview_line.is_empty() and not editor_lyrics.is_empty() and editor_lyric_line >= 0 and editor_lyric_line < editor_lyrics.size():
+		var selected_line: Dictionary = editor_lyrics[editor_lyric_line]
+		var selected_stamp := _clock_ms(float(selected_line.time)) if float(selected_line.time) >= 0.0 else "без времени"
+		preview_line = "ВЫБРАНО [%s] %s" % [selected_stamp, str(selected_line.text)]
+	if preview_line.is_empty():
+		preview_line = "Добавь текст песни в левую панель"
+	var readout_key := "%s|%d|%d" % [preview_line, editor_lyrics.size(), int(get_viewport_rect().size.x)]
+	if readout_key == _editor_lyric_readout_key:
+		return
+	_editor_lyric_readout_key = readout_key
+	var preview_font_size := 19
+	var preview_max_width := get_viewport_rect().size.x - EDITOR_MARGIN * 2.0
+	while preview_font_size > 12 and _text_width(preview_line, preview_font_size) > preview_max_width:
+		preview_font_size -= 1
+	var preview_text := preview_line
+	if preview_font_size <= 12:
+		var char_w := _text_width("М", preview_font_size) + 0.5
+		preview_text = _ellipsize(preview_line, maxi(10, int(preview_max_width / char_w)))
+	var preview_color := GOLD if not editor_lyrics.is_empty() else MUTED
+	if editor_lyric_preview_label.text != preview_text:
+		editor_lyric_preview_label.text = preview_text
+	if editor_lyric_preview_label.get_theme_color("font_color") != preview_color:
+		editor_lyric_preview_label.add_theme_color_override("font_color", preview_color)
+	if editor_lyric_preview_label.get_theme_font_size("font_size") != preview_font_size:
+		editor_lyric_preview_label.add_theme_font_size_override("font_size", preview_font_size)
 
 
 func _draw_editor_import_picker(size: Vector2) -> void:
 	editor_import_hover_index = -1
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.72), true)
+	_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.72), true)
 	var panel := Rect2(size.x * 0.5 - 330.0, 150.0, 660.0, size.y - 300.0)
 	_panel(panel, Color("15161e"))
 	_center_text("ИМПОРТ КАРТЫ", Vector2(panel.get_center().x, panel.position.y + 26.0), 14, GOLD)
@@ -670,15 +1457,15 @@ func _draw_editor_import_picker(size: Vector2) -> void:
 		var count := (document.get("obstacles", []) as Array).size()
 		var current_group := _map_group_key(str(tracks[selected_song].id)) if not tracks.is_empty() else ""
 		var same_song := _song_pair_key(source_song) == current_group
-		draw_rect(row, Color("24291e") if row.has_point(get_local_mouse_position()) else Color("20212b"), true)
-		draw_rect(row, Color("778e43") if row.has_point(get_local_mouse_position()) else BORDER, false, 1.0)
+		_canvas.draw_rect(row, Color("24291e") if row.has_point(get_local_mouse_position()) else Color("20212b"), true)
+		_canvas.draw_rect(row, Color("778e43") if row.has_point(get_local_mouse_position()) else BORDER, false, 1.0)
 		var song_label := source_song + (" · КАРТА ЭТОЙ ПЕСНИ" if same_song else "")
-		draw_string(font, row.position + Vector2(12, 18), _ellipsize(song_label, 58), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 24, 12, PAPER)
+		_canvas.draw_string(font, row.position + Vector2(12, 18), _ellipsize(song_label, 58), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 24, 12, PAPER)
 		var mismatch := absf(float(document.get("duration", 0.0)) - duration) > 0.5
 		var subtitle := "%d выступов · %s" % [count, path.get_file()]
 		if mismatch:
 			subtitle += " · другая длительность"
-		draw_string(font, row.position + Vector2(12, 35), subtitle, HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 24, 10, CORAL if mismatch else MUTED)
+		_canvas.draw_string(font, row.position + Vector2(12, 35), subtitle, HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 24, 10, CORAL if mismatch else MUTED)
 		_add_hit("editor_import_map_%d" % i, row)
 	if editor_import_paths.size() > visible:
 		_button("editor_import_scroll_up", Rect2(panel.end.x - 44.0, panel.position.y + 52.0, 30.0, 30.0), "↑")
@@ -686,14 +1473,20 @@ func _draw_editor_import_picker(size: Vector2) -> void:
 
 
 func _draw_editor_song_picker(size: Vector2) -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.72), true)
-	var panel := Rect2(size.x * 0.5 - 330.0, 150.0, 660.0, size.y - 300.0)
+	_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.82), true)
+	var panel_width := minf(1120.0, size.x - 48.0)
+	var panel_height := minf(780.0, size.y - 48.0)
+	var panel := Rect2((size.x - panel_width) * 0.5, (size.y - panel_height) * 0.5, panel_width, panel_height)
 	_panel(panel, Color("15161e"))
 	_center_text("ВЫБОР ПЕСНИ ДЛЯ КАРТЫ", Vector2(panel.get_center().x, panel.position.y + 26.0), 14, GOLD)
-	_button("editor_song_picker_close", Rect2(panel.end.x - 110.0, panel.position.y + 12.0, 94.0, 28.0), "ЗАКРЫТЬ")
+	_button("editor_song_picker_close", Rect2(panel.end.x - 120.0, panel.position.y + 10.0, 100.0, 32.0), "ЗАКРЫТЬ")
+	var content_top := panel.position.y + 52.0
 	var row_h := 52.0
-	var list_top := panel.position.y + 52.0
-	var visible := maxi(1, int((panel.size.y - 72.0) / row_h))
+	var list_left := panel.position.x + 14.0
+	var list_width := minf(470.0, panel.size.x * 0.48)
+	var preview_rect := Rect2(list_left + list_width + 16.0, content_top, panel.end.x - (list_left + list_width + 30.0), panel.end.y - content_top - 14.0)
+	_panel(preview_rect, Color("0e0f16"))
+	var visible := maxi(1, int((panel.size.y - 82.0) / row_h))
 	var song_indices: Array[int] = []
 	for song_index in range(tracks.size()):
 		if _song_version(str(tracks[song_index].title)) == "plus":
@@ -706,34 +1499,52 @@ func _draw_editor_song_picker(size: Vector2) -> void:
 	if tracks.is_empty():
 		_center_text("Библиотека пуста", panel.get_center(), 14, MUTED)
 		return
+	editor_song_hover_index = selected_song
+	var mouse := get_local_mouse_position()
+	for row_index in range(editor_song_scroll, mini(song_indices.size(), editor_song_scroll + visible)):
+		var hover_row := Rect2(list_left, content_top + float(row_index - editor_song_scroll) * row_h, list_width, row_h - 6.0)
+		if hover_row.has_point(mouse):
+			editor_song_hover_index = song_indices[row_index]
+			break
+	var preview_song_index := editor_song_hover_index if editor_song_hover_index in song_indices else selected_song
+	if preview_song_index >= 0 and preview_song_index < tracks.size():
+		var preview_map := _map_document_for_song(str(tracks[preview_song_index].id))
+		var map_count := (preview_map.get("obstacles", []) as Array).size()
+		_center_text("КАРТА · СЕРЕДИНА ТРЕКА", Vector2(preview_rect.get_center().x, preview_rect.position.y + 22.0), 11, GOLD)
+		var map_rect := Rect2(preview_rect.position.x + 12.0, preview_rect.position.y + 38.0, preview_rect.size.x - 24.0, maxf(60.0, preview_rect.size.y - 82.0))
+		if not _draw_saved_map_preview(map_rect, preview_song_index):
+			_draw_preview_corridor(map_rect)
+		_center_text("%s · %d ВЫСТУПОВ" % [_ellipsize(_map_group_key(str(tracks[preview_song_index].title)), 26), map_count], Vector2(preview_rect.get_center().x, preview_rect.end.y - 22.0), 11, PAPER)
 	for row_index in range(editor_song_scroll, mini(song_indices.size(), editor_song_scroll + visible)):
 		var i := song_indices[row_index]
-		var row := Rect2(panel.position.x + 14.0, list_top + float(row_index - editor_song_scroll) * row_h, panel.size.x - 28.0, row_h - 6.0)
+		var row := Rect2(list_left, content_top + float(row_index - editor_song_scroll) * row_h, list_width, row_h - 6.0)
 		var selected := i == selected_song
-		draw_rect(row, Color("24291e") if selected else (PANEL_HOVER if row.has_point(get_local_mouse_position()) else Color("20212b")), true)
-		draw_rect(row, Color("778e43") if selected else BORDER, false, 1.0)
-		draw_circle(row.position + Vector2(24, row.size.y * 0.5), 14.0, [GOLD, Color("a182ff"), CORAL][i % 3])
+		var hovered := row.has_point(get_local_mouse_position())
+		if hovered:
+			editor_song_hover_index = i
+		_canvas.draw_rect(row, Color("24291e") if selected else (PANEL_HOVER if hovered else Color("20212b")), true)
+		_canvas.draw_rect(row, Color("778e43") if selected else (VIOLET if hovered else BORDER), false, 1.0)
+		_canvas.draw_circle(row.position + Vector2(24, row.size.y * 0.5), 14.0, [GOLD, Color("a182ff"), CORAL][i % 3])
 		_center_text("♫", row.position + Vector2(24, row.size.y * 0.5), 13, BACKGROUND)
-		draw_string(font, row.position + Vector2(48, 20), _ellipsize(str(tracks[i].title), 44), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 160, 13, PAPER)
-		draw_string(font, row.position + Vector2(48, 38), "%s  ·  %s" % [_clock(float(tracks[i].duration)), "LRC" if str(tracks[i].lyrics).get_extension().to_lower() == "lrc" else ("TXT" if not str(tracks[i].lyrics).is_empty() else "НЕТ ТЕКСТА")], HORIZONTAL_ALIGNMENT_LEFT, -1, 10, MUTED)
+		_canvas.draw_string(font, row.position + Vector2(48, 20), _ellipsize(str(tracks[i].title), 36), HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 130, 13, PAPER)
+		_canvas.draw_string(font, row.position + Vector2(48, 38), "%s  ·  %s" % [_clock(float(tracks[i].duration)), "LRC" if str(tracks[i].lyrics).get_extension().to_lower() == "lrc" else ("TXT" if not str(tracks[i].lyrics).is_empty() else "НЕТ ТЕКСТА")], HORIZONTAL_ALIGNMENT_LEFT, row.size.x - 58, 10, MUTED)
 		if selected:
-			_center_text("ВЫБРАНА", Vector2(row.end.x - 56.0, row.get_center().y), 10, GOLD)
+			_center_text("ВЫБРАНА", Vector2(row.end.x - 54.0, row.get_center().y), 9, GOLD)
 		_add_hit("editor_pick_song_%d" % i, row)
-	# Прокрутка списка в окне выбора.
 	if song_indices.size() > visible:
-		_button("editor_song_scroll_up", Rect2(panel.end.x - 44.0, panel.position.y + 52.0, 30.0, 30.0), "↑")
-		_button("editor_song_scroll_down", Rect2(panel.end.x - 44.0, panel.end.y - 40.0, 30.0, 30.0), "↓")
+		_button("editor_song_scroll_up", Rect2(list_left + list_width - 34.0, content_top + 2.0, 28.0, 28.0), "↑")
+		_button("editor_song_scroll_down", Rect2(list_left + list_width - 34.0, panel.end.y - 42.0, 28.0, 28.0), "↓")
 
 
 func _draw_settings(size: Vector2) -> void:
 	_header(size)
-	draw_string(font, Vector2(34, 111), "НАСТРОЙКИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
-	draw_string(font, Vector2(31, 167), "Подстрой игру под себя", HORIZONTAL_ALIGNMENT_LEFT, -1, 38, PAPER)
+	_canvas.draw_string(font, Vector2(34, 111), "НАСТРОЙКИ", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, GOLD)
+	_canvas.draw_string(font, Vector2(31, 167), "Подстрой игру под себя", HORIZONTAL_ALIGNMENT_LEFT, -1, 38, PAPER)
 	var panel := Rect2(34, 190, minf(880.0, size.x - 68), size.y - 212)
 	_draw_settings_panel(panel)
 	var back_rect := Rect2(panel.position.x + 24.0, panel.end.y - 54.0, 150.0, 36.0)
 	_button("settings_back", back_rect, "НАЗАД", true)
-	draw_string(font, Vector2(panel.position.x + 195.0, back_rect.position.y + 23.0), "Голос анализируется локально и не записывается.", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, MUTED)
+	_canvas.draw_string(font, Vector2(panel.position.x + 195.0, back_rect.position.y + 23.0), "Голос анализируется локально и не записывается.", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, MUTED)
 
 
 func _draw_settings_panel(panel: Rect2, show_back := true) -> void:
@@ -750,11 +1561,11 @@ func _draw_settings_panel(panel: Rect2, show_back := true) -> void:
 	var mic_y := panel.end.y - 82.0
 	var meter_rect := Rect2(panel.position.x + 25.0, mic_y, panel.size.x - 50.0, 12.0)
 	var mic_status := "СИГНАЛ ЕСТЬ" if mic_live else ("НЕТ СИГНАЛА" if mic_attempted else "ВЫКЛЮЧЕН")
-	draw_string(font, Vector2(meter_rect.position.x, mic_y - 6.0), "МИКРОФОН: %s" % mic_status, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, GOLD if mic_live else MUTED)
-	draw_rect(meter_rect, Color("30313b"), true)
+	_canvas.draw_string(font, Vector2(meter_rect.position.x, mic_y - 6.0), "МИКРОФОН: %s" % mic_status, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, GOLD if mic_live else MUTED)
+	_canvas.draw_rect(meter_rect, Color("30313b"), true)
 	var mic_amount := clampf(maxf(mic_level, mic_raw_level) / 0.09, 0.0, 1.0)
 	if mic_amount > 0.0 and mic_live:
-		draw_rect(Rect2(meter_rect.position, Vector2(meter_rect.size.x * mic_amount, meter_rect.size.y)), GOLD, true)
+		_canvas.draw_rect(Rect2(meter_rect.position, Vector2(meter_rect.size.x * mic_amount, meter_rect.size.y)), GOLD, true)
 	if show_back:
 		var back_rect := Rect2(panel.position.x + 24.0, panel.end.y - 54.0, 150.0, 36.0)
 		_button("settings_back", back_rect, "НАЗАД", true)
@@ -762,7 +1573,7 @@ func _draw_settings_panel(panel: Rect2, show_back := true) -> void:
 
 func _setting(id: String, label: String, value: String, row: int, panel: Rect2, top: float, gap: float, left := "", right := "") -> void:
 	var y := top + float(row) * gap
-	draw_string(font, Vector2(panel.position.x + 25.0, y + 23.0), label, HORIZONTAL_ALIGNMENT_LEFT, 350, 16, PAPER)
+	_canvas.draw_string(font, Vector2(panel.position.x + 25.0, y + 23.0), label, HORIZONTAL_ALIGNMENT_LEFT, 350, 16, PAPER)
 	_button("setting_%s_value" % id, Rect2(panel.end.x - 268.0, y, 190.0, 36.0), value)
 	if not left.is_empty():
 		_button("setting_%s_left" % id, Rect2(panel.end.x - 322.0, y, 38.0, 36.0), left)
@@ -772,45 +1583,50 @@ func _setting(id: String, label: String, value: String, row: int, panel: Rect2, 
 
 func _draw_game(size: Vector2) -> void:
 	_header(size)
-	var status := "%s / %s · ПРОЙДЕНО %d" % [_clock(elapsed), _clock(duration), score]
-	var title_width := size.x * 0.5
-	var status_width := font.get_string_size(status, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x
+	var status := "%s / %s" % [_clock(elapsed), _clock(duration)]
 	var name := str(tracks[selected_song].title) if not tracks.is_empty() else "Трасса"
 	if pause_from_editor:
-		name = _map_group_key(str(tracks[selected_song].id)) + " · МИНУС"
-	name = _ellipsize(name, maxi(12, int((size.x - 60.0 - status_width - 20.0) / 8.5)))
-	draw_string(font, Vector2(30, 104), name, HORIZONTAL_ALIGNMENT_LEFT, title_width, 19, PAPER)
-	draw_string(font, Vector2(30, 101), status, HORIZONTAL_ALIGNMENT_RIGHT, size.x - 60.0, 11, MUTED)
+		name = _map_group_key(str(tracks[selected_song].id)) + (" · ПЛЮС" if playback_version == "plus" else " · МИНУС")
+	name = _ellipsize(name, maxi(12, int(size.x * 0.45 / 9.0)))
+	_canvas.draw_string(font, Vector2(36, 105), "СЕЙЧАС В ЭФИРЕ", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, CYAN)
+	_canvas.draw_string(font, Vector2(170, 106), name, HORIZONTAL_ALIGNMENT_LEFT, size.x * 0.42, 15, PAPER)
+	var score_label := "%d  ·  УЧАСТКОВ ПРОЙДЕНО" % score
+	var score_width := _text_width(score_label, 10)
+	_canvas.draw_string(font, Vector2(size.x - score_width - 194.0, 104), score_label, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, GOLD)
+	_canvas.draw_string(font, Vector2(size.x - 166.0, 105), status, HORIZONTAL_ALIGNMENT_RIGHT, 140.0, 12, MUTED)
 	var field := Rect2(10, 123, size.x - 20, size.y - 274)
-	_panel(field, Color("0e0f16"))
+	_panel(field, Color("0c0f1d"))
 	_draw_corridor(field.grow(-1), false)
 	_draw_voice_meter(field)
 	var progress := clampf(elapsed / maxf(duration, 1.0), 0.0, 1.0)
-	var progress_rect := Rect2(14, size.y - 131, size.x - 28, 4)
-	draw_rect(progress_rect, Color("31323d"), true)
+	var progress_rect := Rect2(24, size.y - 131, size.x - 48, 5)
+	_canvas.draw_rect(progress_rect.grow(3.0), Color("111321"), true, -1.0, 5.0)
+	_canvas.draw_rect(progress_rect, Color("30354d"), true, -1.0, 3.0)
 	var filled := progress_rect.size.x * progress
 	if filled > 0.0:
-		draw_rect(Rect2(progress_rect.position, Vector2(filled, progress_rect.size.y)), GOLD, true)
+		_canvas.draw_rect(Rect2(progress_rect.position, Vector2(filled, progress_rect.size.y)), GOLD, true, -1.0, 3.0)
 	# Бегунок и данные для клика по полосе: во время игры по ней можно перемотаться.
 	var knob_x := progress_rect.position.x + filled
-	draw_circle(Vector2(knob_x, progress_rect.get_center().y), 6.0, GOLD)
-	draw_circle(Vector2(knob_x, progress_rect.get_center().y), 2.5, BACKGROUND)
+	_canvas.draw_circle(Vector2(knob_x, progress_rect.get_center().y), 9.0, Color(GOLD.r, GOLD.g, GOLD.b, 0.16))
+	_canvas.draw_circle(Vector2(knob_x, progress_rect.get_center().y), 5.0, PAPER)
+	_canvas.draw_circle(Vector2(knob_x, progress_rect.get_center().y), 2.5, GOLD)
 	_add_hit("game_progress", progress_rect.grow(8.0))
-	var lyric_box := Rect2(10, size.y - 116, size.x - 20, 63)
-	draw_rect(lyric_box, PANEL, true)
-	draw_rect(lyric_box, BORDER, false, 1.0)
-	_center_text("ТЕКСТ ПЕСНИ", Vector2(lyric_box.get_center().x, lyric_box.position.y + 13), 11, MUTED)
+	var lyric_box := Rect2(size.x * 0.1, size.y - 108.0, size.x * 0.8, 56.0)
+	_canvas.draw_rect(lyric_box.grow(4.0), Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.08), true, -1.0, 14.0)
+	_canvas.draw_rect(lyric_box, Color("111525"), true, -1.0, 12.0)
+	_canvas.draw_rect(lyric_box, Color("343a58"), false, 1.0, 12.0)
 	var current_lyric := _lyric_now()
 	if current_lyric.is_empty():
 		current_lyric = "♪" if not lyrics.is_empty() else "Добавь строки в редакторе карты или файл .lrc"
-	var lyric_font_size := 25
-	var max_lyric_width := lyric_box.size.x - 40.0
-	while lyric_font_size > 12 and font.get_string_size(current_lyric, HORIZONTAL_ALIGNMENT_LEFT, -1, lyric_font_size).x > max_lyric_width:
+	var next_lyric := _lyric_next()
+	var lyric_font_size := 27
+	var max_lyric_width := lyric_box.size.x - 32.0
+	while lyric_font_size > 12 and _text_width(current_lyric, lyric_font_size) > max_lyric_width:
 		lyric_font_size -= 1
 	if lyric_font_size <= 12:
-		var max_chars := maxi(10, int(max_lyric_width / (font.get_string_size("М", HORIZONTAL_ALIGNMENT_LEFT, -1, lyric_font_size).x + 0.5)))
+		var max_chars := maxi(10, int(max_lyric_width / (_text_width("М", lyric_font_size) + 0.5)))
 		current_lyric = _ellipsize(current_lyric, max_chars)
-	_center_text(current_lyric, Vector2(lyric_box.get_center().x, lyric_box.position.y + 41), lyric_font_size, GOLD if not lyrics.is_empty() else MUTED)
+	_center_text(current_lyric, lyric_box.get_center(), lyric_font_size, GOLD if not lyrics.is_empty() else MUTED)
 	_button("game_menu", Rect2(25, size.y - 45, 130, 31), "В МЕНЮ")
 	_button("pause", Rect2(size.x - 142, size.y - 45, 117, 31), "ПАУЗА" if not is_paused else "ПРОДОЛЖИТЬ")
 	if pause_menu:
@@ -828,10 +1644,11 @@ func _draw_game(size: Vector2) -> void:
 
 
 func _draw_pause_menu(size: Vector2) -> void:
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.78), true)
+	_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.78), true)
 	if pause_settings:
-		_draw_settings_panel(Rect2(size.x * 0.5 - 430.0, 90.0, 860.0, size.y - 180.0), false)
-		_button("pause_settings_back", Rect2(size.x * 0.5 - 115.0, size.y - 126.0, 230.0, 38.0), "НАЗАД", true)
+		var settings_panel := Rect2(size.x * 0.5 - 430.0, 90.0, 860.0, size.y - 180.0)
+		_draw_settings_panel(settings_panel, false)
+		_button("pause_settings_back", Rect2(settings_panel.position.x + 24.0, settings_panel.end.y - 54.0, 150.0, 36.0), "НАЗАД", true)
 		return
 	var panel := Rect2(size.x * 0.5 - 190.0, size.y * 0.5 - 205.0, 380.0, 410.0)
 	_panel(panel, Color("15161e"))
@@ -892,79 +1709,310 @@ func _draw_finish_line(rect: Rect2) -> void:
 		return
 	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
 	var ball_x := rect.position.x + rect.size.x * (0.24 if mode == "map_editor" else 0.5)
-	var finish_time := editor_trim_end if mode == "map_editor" else playback_end
-	var finish_x := ball_x + (finish_time - elapsed) * screen_speed
-	if finish_x + 22.0 < rect.position.x or finish_x - 22.0 > rect.end.x:
-		return
-	draw_rect(Rect2(finish_x - 4.0, rect.position.y, 8.0, rect.size.y), Color("f4c84e"), true)
-	var cell := 12.0
-	var rows := maxi(1, int(ceil(rect.size.y / cell)))
-	for row in range(rows):
-		var left_y := rect.position.y + float(row) * cell
-		var left_h := minf(cell, rect.end.y - left_y)
-		draw_rect(Rect2(finish_x - 22.0, left_y, 18.0, left_h), Color("f5f3ec") if row % 2 == 0 else Color("1a1b22"), true)
-		draw_rect(Rect2(finish_x + 4.0, left_y, 18.0, left_h), Color("1a1b22") if row % 2 == 0 else Color("f5f3ec"), true)
-	draw_line(Vector2(finish_x - 22.0, rect.position.y), Vector2(finish_x - 22.0, rect.end.y), Color("f4c84e"), 2.0)
-	draw_line(Vector2(finish_x + 22.0, rect.position.y), Vector2(finish_x + 22.0, rect.end.y), Color("f4c84e"), 2.0)
-	_center_text("ФИНИШ", Vector2(finish_x, rect.position.y + 22.0), 13, Color("f4c84e"))
+	var rects: Array[Rect2] = []
+	_build_finish_rects(rect, ball_x, screen_speed, elapsed, rects, mode == "map_editor")
+	_draw_finish_cached(rect, rects)
 
 
 func _draw_corridor(rect: Rect2, preview: bool) -> void:
 	if preview and mode != "map_editor":
 		_draw_preview_corridor(rect)
 		return
-	var ball_x := rect.position.x + rect.size.x * 0.24 if preview and mode == "map_editor" else rect.position.x + rect.size.x * 0.5
-	var screen_speed := rect.size.x / MAP_SCREEN_SECONDS
-	draw_rect(rect, Color("111116"))
-	var samples := maxi(192, int(ceil(rect.size.x / 3.0)))
-	var top_edge := PackedVector2Array()
-	var bottom_edge := PackedVector2Array()
+	if preview and mode == "map_editor":
+		# Полная отрисовка редактора одним проходом (для тестов/совместимости).
+		_draw_editor_field_track(rect)
+		return
+	# Игровой заезд: трасса пересчитывается в кэш и рисуется из готовых
+	# геометрии и прямоугольников — без 2000+ draw_rect каждый кадр.
+	var field := rect
+	var ball_x := field.position.x + field.size.x * 0.5
+	var screen_speed := field.size.x / MAP_SCREEN_SECONDS
+	var sig := "%.2f|%.2f|%.2f|%.2f|%.6f|%d|%d" % [field.position.x, field.position.y, field.size.x, field.size.y, elapsed, corridor.size(), obstacles.size()]
+	if sig != _corridor_cache_sig:
+		_corridor_cache_sig = sig
+		_corridor_cache_rect = field
+		_corridor_cache_elapsed = elapsed
+		_corridor_cache_ball_x = ball_x
+		_build_track_cache(field, ball_x, screen_speed, elapsed, false, _corridor_cache_top, _corridor_cache_bottom, _corridor_cache_track, _corridor_cache_top_smooth, _corridor_cache_bottom_smooth, _corridor_cache_wall_rects_top, _corridor_cache_wall_rects_bottom, _corridor_cache_finish_rects, false)
+	_draw_stage_backdrop(field)
+	_track_fill_top = _corridor_cache_top_smooth
+	_track_fill_bottom = _corridor_cache_bottom_smooth
+	_draw_track_cached(field, _corridor_cache_track, _corridor_cache_top_smooth, _corridor_cache_bottom_smooth, _corridor_cache_wall_rects_top, _corridor_cache_wall_rects_bottom)
+	_draw_finish_cached(field, _corridor_cache_finish_rects)
+	# Шарик.
+	var ball_radius := clampf(field.size.y * 0.043, 20.0, 32.0)
+	var ball_center_y := clampf(field.position.y + ball_y * field.size.y, field.position.y + ball_radius, field.end.y - ball_radius)
+	_draw_ball(Vector2(ball_x, ball_center_y), ball_radius)
+
+
+func _build_track_cache(field: Rect2, ball_x: float, screen_speed: float, time_now: float, editor_mode: bool, out_top: PackedVector2Array, out_bottom: PackedVector2Array, out_track: PackedVector2Array, out_top_smooth: PackedVector2Array, out_bottom_smooth: PackedVector2Array, out_wall_top: Array[PackedVector2Array], out_wall_bottom: Array[PackedVector2Array], out_finish: Array[Rect2], is_editor: bool) -> void:
+	# Считает геометрию трассы один раз: края, сглаженные линии, контуры выступов и финиша.
+	out_top.clear()
+	out_bottom.clear()
+	out_track.clear()
+	out_top_smooth.clear()
+	out_bottom_smooth.clear()
+	out_wall_top.clear()
+	out_wall_bottom.clear()
+	out_finish.clear()
+	var samples := maxi(96, int(ceil(field.size.x / 8.0)))
+	var sample_times: Array[float] = []
 	for i in range(samples + 1):
-		var x := rect.position.x + rect.size.x * float(i) / float(samples)
-		var time := elapsed + (x - ball_x) / screen_speed
-		var bounds := _editor_bounds(time) if mode == "map_editor" else _corridor_at(time)
-		top_edge.append(Vector2(x, rect.position.y + bounds.x * rect.size.y))
-		bottom_edge.append(Vector2(x, rect.position.y + bounds.y * rect.size.y))
-	var track := top_edge.duplicate()
-	for i in range(bottom_edge.size() - 1, -1, -1):
-		track.append(bottom_edge[i])
-	draw_colored_polygon(track, Color("8b8b89"))
-	for edge in [top_edge, bottom_edge]:
-		var smooth_edge := _smooth_track_edge(edge)
-		draw_polyline(smooth_edge, Color(0.02, 0.02, 0.025, 0.95), 14.0, true)
-		draw_polyline(smooth_edge, Color("c18c1e"), 9.0, true)
-		draw_polyline(smooth_edge, Color("f4c84e"), 5.0, true)
-		draw_polyline(smooth_edge, Color("fff0a0"), 1.5, true)
-	_draw_finish_line(rect)
-	if preview and mode == "map_editor" and editor_selected_obstacle >= 0 and editor_selected_obstacle < editor_obstacles.size():
-		var obstacle: Dictionary = editor_obstacles[editor_selected_obstacle]
-		var marker_time := float(obstacle.time) + float(obstacle.width) * 0.5
-		var marker_x := ball_x + (marker_time - elapsed) * screen_speed
-		var marker_y := rect.position.y + (0.04 if obstacle.side == "top" else 0.96) * rect.size.y
-		draw_circle(Vector2(marker_x, marker_y), 7.0, Color("15161e"), true)
-		draw_arc(Vector2(marker_x, marker_y), 7.0, 0.0, TAU, 24, GOLD, 2.0, true)
-	if not preview or mode == "map_editor":
-		var ball_radius := clampf(rect.size.y * 0.043, 20.0, 32.0)
-		var ball_y_position := 0.5 if preview else ball_y
-		var ball_center_y := clampf(rect.position.y + ball_y_position * rect.size.y, rect.position.y + ball_radius, rect.end.y - ball_radius)
-		_draw_ball(Vector2(ball_x, ball_center_y), ball_radius)
+		var x := field.position.x + field.size.x * float(i) / float(samples)
+		sample_times.append(time_now + (x - ball_x) / screen_speed)
+	var source_obstacles: Array[Dictionary] = editor_obstacles if is_editor else obstacles
+	for obstacle in source_obstacles:
+		_add_obstacle_corner_times(sample_times, obstacle)
+	var visible_start := time_now + (field.position.x - ball_x) / screen_speed
+	var visible_end := time_now + (field.end.x - ball_x) / screen_speed
+	_add_obstacle_intersection_times(sample_times, source_obstacles, visible_start, visible_end)
+	sample_times.sort()
+	var previous_time := NAN
+	for t in sample_times:
+		if not is_nan(previous_time) and absf(t - previous_time) < 0.0000001:
+			continue
+		previous_time = t
+		var x := ball_x + (t - time_now) * screen_speed
+		if x < field.position.x - 0.01 or x > field.end.x + 0.01:
+			continue
+		if _is_rectangle_boundary(t, source_obstacles):
+			var bounds_before := _editor_bounds(t, -1) if is_editor else _obstacle_bounds_exact(t, obstacles, -1)
+			var bounds_after := _editor_bounds(t, 1) if is_editor else _obstacle_bounds_exact(t, obstacles, 1)
+			out_top.append(Vector2(x, field.position.y + bounds_before.x * field.size.y))
+			out_bottom.append(Vector2(x, field.position.y + bounds_before.y * field.size.y))
+			out_top.append(Vector2(x, field.position.y + bounds_after.x * field.size.y))
+			out_bottom.append(Vector2(x, field.position.y + bounds_after.y * field.size.y))
+		else:
+			var bounds := _editor_bounds(t) if is_editor else _corridor_bounds_exact(t)
+			out_top.append(Vector2(x, field.position.y + bounds.x * field.size.y))
+			out_bottom.append(Vector2(x, field.position.y + bounds.y * field.size.y))
+	out_track.resize(out_top.size() + out_bottom.size())
+	for i in range(out_top.size()):
+		out_track[i] = out_top[i]
+	for i in range(out_bottom.size()):
+		out_track[out_top.size() + i] = out_bottom[out_bottom.size() - 1 - i]
+	out_top_smooth.append_array(out_top)
+	out_bottom_smooth.append_array(out_bottom)
+	_build_wall_rects(field, out_top_smooth, true, out_wall_top)
+	_build_wall_rects(field, out_bottom_smooth, false, out_wall_bottom)
+	_build_finish_rects(field, ball_x, screen_speed, time_now, out_finish, is_editor)
+
+
+func _build_wall_rects(field: Rect2, edge: PackedVector2Array, from_top: bool, out_rects: Array[PackedVector2Array]) -> void:
+	# Строим выступ как один непрерывный контур, чтобы не было швов на сглаженных углах.
+	var base_y := field.position.y if from_top else field.end.y
+	var n := edge.size()
+	var i := 0
+	while i < n:
+		var has_wall := (edge[i].y - base_y > 0.001) if from_top else (base_y - edge[i].y > 0.001)
+		if not has_wall:
+			i += 1
+			continue
+		var start := i
+		while i < n:
+			var depth := (edge[i].y - base_y) if from_top else (base_y - edge[i].y)
+			if depth <= 0.001:
+				break
+			i += 1
+		var finish := i - 1
+		if finish <= start:
+			continue
+		var polygon := PackedVector2Array()
+		var wall_start_x := edge[start].x
+		if start > 0 and is_equal_approx(edge[start - 1].x, edge[start].x):
+			# Прямоугольник задаёт ступень двумя вершинами с одинаковым X.
+			# Начинаем заливку с нижней вершины, иначе основание соединится
+			# наклонным сегментом с верхней вершиной стены.
+			wall_start_x = edge[start - 1].x
+		polygon.append(Vector2(wall_start_x, base_y))
+		for k in range(start, finish + 1):
+			polygon.append(edge[k])
+		polygon.append(Vector2(edge[finish].x, base_y))
+		out_rects.append(polygon)
+
+
+func _build_finish_rects(field: Rect2, ball_x: float, screen_speed: float, time_now: float, out_rects: Array[Rect2], is_editor: bool) -> void:
+	# Финишная линия: прямоугольники считаем один раз на кадр/изменение.
+	var finish_time := editor_trim_end if is_editor else playback_end
+	var finish_x := ball_x + (finish_time - time_now) * screen_speed
+	if finish_x + 22.0 < field.position.x or finish_x - 22.0 > field.end.x:
+		return
+	var cell := 12.0
+	var rows := maxi(1, int(ceil(field.size.y / cell)))
+	out_rects.append(Rect2(finish_x - 4.0, field.position.y, 8.0, field.size.y))
+	for row in range(rows):
+		var left_y := field.position.y + float(row) * cell
+		var left_h := minf(cell, field.end.y - left_y)
+		out_rects.append(Rect2(finish_x - 22.0, left_y, 18.0, left_h))
+		out_rects.append(Rect2(finish_x + 4.0, left_y, 18.0, left_h))
+	out_rects.append(Rect2(finish_x - 22.0, field.position.y, 1.0, field.size.y))
+	out_rects.append(Rect2(finish_x + 22.0, field.position.y, 1.0, field.size.y))
+
+
+func _fill_track_ribbon(top_edge: PackedVector2Array, bottom_edge: PackedVector2Array, fill_color: Color) -> void:
+	# Заливка «стекла» трассы полосой выпуклых четырёхугольников через triangle_array:
+	# без триангуляции вогнутого полигона на каждом кадре (draw_colored_polygon дорогой).
+	var n := mini(top_edge.size(), bottom_edge.size())
+	if n < 2:
+		return
+	var points := PackedVector2Array()
+	points.resize(n * 2)
+	for i in range(n):
+		points[i] = top_edge[i]
+		points[n + i] = bottom_edge[i]
+	var need_indices := _corridor_fill_indices.size() != (n - 1) * 6
+	if need_indices:
+		_corridor_fill_indices.resize((n - 1) * 6)
+		var out := 0
+		for i in range(n - 1):
+			_corridor_fill_indices[out] = i
+			_corridor_fill_indices[out + 1] = i + 1
+			_corridor_fill_indices[out + 2] = n + i
+			_corridor_fill_indices[out + 3] = i + 1
+			_corridor_fill_indices[out + 4] = n + i + 1
+			_corridor_fill_indices[out + 5] = n + i
+			out += 6
+	if _corridor_fill_colors.size() != n * 2:
+		_corridor_fill_colors.resize(n * 2)
+		_corridor_fill_colors.fill(fill_color)
+	RenderingServer.canvas_item_add_triangle_array(_canvas.get_canvas_item(), _corridor_fill_indices, points, _corridor_fill_colors)
+
+
+func _draw_track_cached(field: Rect2, track: PackedVector2Array, top_smooth: PackedVector2Array, bottom_smooth: PackedVector2Array, wall_top: Array[PackedVector2Array], wall_bottom: Array[PackedVector2Array]) -> void:
+	# Заливка стекла и непрерывных полигонов препятствий.
+	if _track_fill_top.size() >= 2 and _track_fill_bottom.size() >= 2:
+		_fill_track_ribbon(_track_fill_top, _track_fill_bottom, TRACK_INTERIOR_COLOR)
+	for wall_polygon in wall_top:
+		_fill_wall_ribbon(wall_polygon, field.position.y, TRACK_WALL_COLOR)
+	for wall_polygon in wall_bottom:
+		_fill_wall_ribbon(wall_polygon, field.end.y, TRACK_WALL_COLOR)
+	# Края трассы.
+	for smooth_edge in [top_smooth, bottom_smooth]:
+		if smooth_edge.size() < 2:
+			continue
+		_canvas.draw_polyline(smooth_edge, Color(0.015, 0.02, 0.05, 0.96), 16.0, false)
+		_canvas.draw_polyline(smooth_edge, Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.18), 10.0, false)
+		_canvas.draw_polyline(smooth_edge, Color("7550b2"), 6.0, false)
+		_canvas.draw_polyline(smooth_edge, GOLD, 3.0, false)
+		_canvas.draw_polyline(smooth_edge, Color("fff0bd"), 1.0, false)
+
+
+func _fill_wall_ribbon(wall_polygon: PackedVector2Array, base_y: float, fill_color: Color) -> void:
+	# Не отдаём вогнутую стенку авто-триангуляции: каждая соседняя пара точек
+	# строит свой четырёхугольник с общими вершинами, поэтому на стыках нет T-junctions.
+	var n := wall_polygon.size() - 2
+	if n < 2:
+		return
+	var points := PackedVector2Array()
+	points.resize(n * 2)
+	for i in range(n):
+		var edge_point := wall_polygon[i + 1]
+		points[i] = edge_point
+		points[n + i] = Vector2(edge_point.x, base_y)
+	var indices := PackedInt32Array()
+	indices.resize((n - 1) * 6)
+	var out := 0
+	for i in range(n - 1):
+		indices[out] = i
+		indices[out + 1] = i + 1
+		indices[out + 2] = n + i
+		indices[out + 3] = i + 1
+		indices[out + 4] = n + i + 1
+		indices[out + 5] = n + i
+		out += 6
+	var colors := PackedColorArray()
+	colors.resize(n * 2)
+	colors.fill(fill_color)
+	RenderingServer.canvas_item_add_triangle_array(_canvas.get_canvas_item(), indices, points, colors)
+
+
+func _draw_finish_cached(field: Rect2, rects: Array[Rect2]) -> void:
+	if rects.is_empty():
+		return
+	var finish_x := rects[0].position.x + 4.0
+	_canvas.draw_rect(rects[0], Color("f4c84e"), true)
+	var row_height := 12.0
+	var rows := maxi(1, int(ceil(field.size.y / row_height)))
+	for row in range(rows):
+		var y := field.position.y + float(row) * row_height
+		var height := minf(row_height, field.end.y - y)
+		var left_color := Color("f5f3ec") if row % 2 == 0 else Color("1a1b22")
+		var right_color := Color("1a1b22") if row % 2 == 0 else Color("f5f3ec")
+		_canvas.draw_rect(Rect2(finish_x - 22.0, y, 18.0, height), left_color, true)
+		_canvas.draw_rect(Rect2(finish_x + 4.0, y, 18.0, height), right_color, true)
+	_canvas.draw_line(Vector2(finish_x - 22.0, field.position.y), Vector2(finish_x - 22.0, field.end.y), Color("f4c84e"), 2.0)
+	_canvas.draw_line(Vector2(finish_x + 22.0, field.position.y), Vector2(finish_x + 22.0, field.end.y), Color("f4c84e"), 2.0)
+
+
+func _draw_stage_backdrop(rect: Rect2) -> void:
+	# Фон сцены: прожекторы и звёзды кэшируются по размеру прямоугольника.
+	var cache_key := "%.2f|%.2f|%.2f|%.2f" % [rect.position.x, rect.position.y, rect.size.x, rect.size.y]
+	if _stage_beams_rect.size != rect.size or _stage_beams_rect.position != rect.position:
+		_stage_beams_rect = rect
+		_stage_beams.clear()
+		for i in range(4):
+			var u := float(i) / 3.0
+			var x := rect.position.x + rect.size.x * (0.12 + u * 0.76)
+			var beam_end := rect.position.y + rect.size.y * (0.42 + 0.14 * sin(u * PI))
+			_stage_beams.append(PackedVector2Array([
+				Vector2(x - 18.0, rect.position.y),
+				Vector2(x + 18.0, rect.position.y),
+				Vector2(x + 84.0, beam_end),
+				Vector2(x - 84.0, beam_end),
+			]))
+		_stage_stars.clear()
+		for i in range(30):
+			var seed := float(i + 1)
+			var u := fposmod(sin(seed * 127.1) * 43758.5453, 1.0)
+			var v := fposmod(sin(seed * 311.7) * 24634.6345, 1.0)
+			var radius := 0.8 + fposmod(seed * 0.73, 1.0) * 1.6
+			_stage_stars.append(Vector3(rect.position.x + u * rect.size.x, rect.position.y + v * rect.size.y, radius))
+	_canvas.draw_rect(rect, TRACK_WALL_COLOR, true)
+	var beam_color := Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.055)
+	for beam in _stage_beams:
+		_canvas.draw_colored_polygon(beam, beam_color)
+	_draw_starfield_cached()
+	var center := rect.get_center()
+	_canvas.draw_circle(Vector2(center.x, rect.position.y + rect.size.y * 0.5), rect.size.y * 0.34, Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.025))
+
+
+func _draw_starfield(rect: Rect2) -> void:
+	# Совместимость: если кэш не совпадает с rect — перестраиваем.
+	if _stage_stars_rect.size != rect.size or _stage_stars_rect.position != rect.position:
+		_stage_stars_rect = rect
+		_stage_stars.clear()
+		for i in range(30):
+			var seed := float(i + 1)
+			var u := fposmod(sin(seed * 127.1) * 43758.5453, 1.0)
+			var v := fposmod(sin(seed * 311.7) * 24634.6345, 1.0)
+			var radius := 0.8 + fposmod(seed * 0.73, 1.0) * 1.6
+			_stage_stars.append(Vector3(rect.position.x + u * rect.size.x, rect.position.y + v * rect.size.y, radius))
+	_draw_starfield_cached()
+
+
+func _draw_starfield_cached() -> void:
+	var glow := Color(CYAN.r, CYAN.g, CYAN.b, 0.16)
+	var star := Color("d8f7ff", 0.72)
+	var star_halo := Color(star.r, star.g, star.b, 0.5)
+	for i in range(_stage_stars.size()):
+		var s := _stage_stars[i]
+		var point := Vector2(s.x, s.y)
+		var radius := s.z
+		_canvas.draw_circle(point, radius * 3.2, glow)
+		_canvas.draw_circle(point, radius, star)
+		if i % 7 == 0:
+			_canvas.draw_line(point - Vector2(radius * 2.5, 0.0), point + Vector2(radius * 2.5, 0.0), star_halo, 1.0, true)
+			_canvas.draw_line(point - Vector2(0.0, radius * 2.5), point + Vector2(0.0, radius * 2.5), star_halo, 1.0, true)
 
 
 func _smooth_track_edge(points: PackedVector2Array) -> PackedVector2Array:
-	if points.size() < 3:
-		return points
-	var smooth := PackedVector2Array([points[0]])
-	for i in range(points.size() - 1):
-		var a := points[i]
-		var b := points[i + 1]
-		smooth.append(a.lerp(b, 0.25))
-		smooth.append(a.lerp(b, 0.75))
-	smooth.append(points[points.size() - 1])
-	return smooth
+	# Оставляем исходные вершины без дополнительной разбивки, чтобы углы препятствий были чёткими.
+	return points
 
 
 func _fill_wall(rect: Rect2, depths: PackedVector2Array, from_top: bool) -> void:
-	# Заливаем каждую непрерывную область, где глубина выступа > 0, трапециями между соседними точками.
+	# Заливка стен (используется при полной отрисовке, для тестов/совместимости).
+	var rects: Array[Rect2] = []
 	var i := 0
 	var n := depths.size()
 	while i < n:
@@ -975,16 +2023,13 @@ func _fill_wall(rect: Rect2, depths: PackedVector2Array, from_top: bool) -> void
 		while i < n and depths[i].y > 0.5:
 			i += 1
 		var finish := mini(i, n - 1)
-		var wall_color := Color("20201f")
 		var base_y := rect.position.y if from_top else rect.end.y
-		# Контур выступа: начинается и заканчивается на краю трассы.
 		var profile := PackedVector2Array([Vector2(depths[start].x, base_y)])
 		for k in range(start, finish + 1):
 			var px := depths[k].x
 			var py := base_y + depths[k].y if from_top else base_y - depths[k].y
 			profile.append(Vector2(px, py))
 		profile.append(Vector2(depths[finish].x, base_y))
-		# Заливка тонкими вертикальными прямоугольниками от края трассы до контура.
 		for k in range(profile.size() - 1):
 			var a := profile[k]
 			var b := profile[k + 1]
@@ -1003,9 +2048,11 @@ func _fill_wall(rect: Rect2, depths: PackedVector2Array, from_top: bool) -> void
 				var sx0 := lerpf(x0, x1, u0)
 				var sx1 := lerpf(x0, x1, u1)
 				if from_top:
-					draw_rect(Rect2(sx0, base_y, sx1 - sx0 + 0.6, top - base_y), wall_color, true)
+					rects.append(Rect2(sx0, base_y, sx1 - sx0 + 0.6, top - base_y))
 				else:
-					draw_rect(Rect2(sx0, bottom, sx1 - sx0 + 0.6, base_y - bottom), wall_color, true)
+					rects.append(Rect2(sx0, bottom, sx1 - sx0 + 0.6, base_y - bottom))
+	for r in rects:
+		_canvas.draw_rect(r, Color("20201f"), true)
 
 
 func _draw_wall_outline(points: PackedVector2Array, base_y: float, from_top: bool, rect: Rect2) -> void:
@@ -1029,12 +2076,12 @@ func _draw_wall_outline(points: PackedVector2Array, base_y: float, from_top: boo
 			segment.append(points[k])
 		segment.append(Vector2(points[finish].x, base_y))
 		if segment.size() >= 2:
-			draw_polyline(segment, Color(0.04, 0.04, 0.04, 0.9), 13.0, true)
-			draw_polyline(segment, Color("e9bd30"), 6.0, true)
-			draw_polyline(segment, Color("ffe064"), 2.0, true)
+			_canvas.draw_polyline(segment, Color(0.04, 0.04, 0.04, 0.9), 13.0, true)
+			_canvas.draw_polyline(segment, Color("e9bd30"), 6.0, true)
+			_canvas.draw_polyline(segment, Color("ffe064"), 2.0, true)
 
 
-func _editor_bounds(t: float) -> Vector2:
+func _editor_bounds(t: float, edge_side := 0) -> Vector2:
 	var top := 0.0
 	var bottom := 0.0
 	for obstacle in editor_obstacles:
@@ -1042,6 +2089,9 @@ func _editor_bounds(t: float) -> Vector2:
 		var width: float = float(obstacle.width)
 		if local < 0.0 or local > width:
 			continue
+		if (absf(local) <= 0.0000001 and edge_side < 0) or (absf(local - width) <= 0.0000001 and edge_side > 0):
+			if str(obstacle.get("shape", "triangle")) == "rectangle":
+				continue
 		var progress := local / width
 		var envelope := _obstacle_envelope(str(obstacle.shape), progress)
 		var depth := float(obstacle.depth) * clampf(envelope, 0.0, 1.0)
@@ -1056,62 +2106,170 @@ func _preview_bounds(t: float) -> Vector2:
 	return Vector2(top, bottom)
 
 
-func _draw_preview_corridor(rect: Rect2) -> void:
-	draw_rect(rect, Color("8b8b89"))
-	var samples := 72
-	var top_points := PackedVector2Array()
-	var bottom_points := PackedVector2Array()
+func _draw_saved_map_preview(rect: Rect2, song_index: int) -> bool:
+	if song_index < 0 or song_index >= tracks.size() or rect.size.x <= 0.0 or rect.size.y <= 0.0:
+		return false
+	var document := _map_document_for_song(str(tracks[song_index].id))
+	var map_obstacles: Array = document.get("obstacles", [])
+	if map_obstacles.is_empty():
+		return false
+	var song_duration := maxf(float(tracks[song_index].duration), 1.0)
+	var window_duration := minf(MAP_SCREEN_SECONDS, song_duration)
+	var center_time := song_duration * 0.5
+	var best_center := center_time
+	var best_count := -1
+	for obstacle in map_obstacles:
+		var candidate_center := float(obstacle.time) + float(obstacle.width) * 0.5
+		var window_start := candidate_center - window_duration * 0.5
+		var window_end := candidate_center + window_duration * 0.5
+		var count := 0
+		for candidate in map_obstacles:
+			var candidate_start := float(candidate.time)
+			var candidate_end := candidate_start + float(candidate.width)
+			if candidate_end >= window_start and candidate_start <= window_end:
+				count += 1
+		if count > best_count or (count == best_count and absf(candidate_center - center_time) < absf(best_center - center_time)):
+			best_count = count
+			best_center = candidate_center
+	var half_window := window_duration * 0.5
+	center_time = clampf(best_center, half_window, maxf(half_window, song_duration - half_window))
+	var top := PackedVector2Array()
+	var bottom := PackedVector2Array()
+	var samples := 128
+	var sample_times: Array[float] = []
 	for i in range(samples + 1):
-		var u := float(i) / float(samples)
-		var x := rect.position.x + rect.size.x * u
-		var bounds := _preview_bounds(u * 18.0)
-		top_points.append(Vector2(x, rect.position.y + bounds.x * rect.size.y))
-		bottom_points.append(Vector2(x, rect.position.y + bounds.y * rect.size.y))
-	var top_poly := PackedVector2Array([rect.position, Vector2(rect.end.x, rect.position.y)])
-	for i in range(top_points.size() - 1, -1, -1):
-		top_poly.append(top_points[i])
-	draw_colored_polygon(top_poly, Color("111116"))
-	var bottom_poly := PackedVector2Array([Vector2(rect.position.x, rect.end.y)])
-	for i in range(bottom_points.size()):
-		bottom_poly.append(bottom_points[i])
-	bottom_poly.append(Vector2(rect.end.x, rect.end.y))
-	draw_colored_polygon(bottom_poly, Color("111116"))
-	for edge in [top_points, bottom_points]:
-		draw_polyline(edge, Color(0.04, 0.04, 0.04, 0.9), 12.0, true)
-		draw_polyline(edge, Color("e9bd30"), 6.0, true)
-		draw_polyline(edge, Color("ffe064"), 2.0, true)
+		var fraction := float(i) / float(samples)
+		sample_times.append(center_time + (fraction - 0.5) * window_duration)
+	for obstacle in map_obstacles:
+		_add_obstacle_corner_times(sample_times, obstacle)
+	_add_obstacle_intersection_times(sample_times, map_obstacles, center_time - window_duration * 0.5, center_time + window_duration * 0.5)
+	sample_times.sort()
+	var previous_time := NAN
+	for sample_time in sample_times:
+		var x := rect.position.x + ((sample_time - center_time) / window_duration + 0.5) * rect.size.x
+		if x < rect.position.x - 0.01 or x > rect.end.x + 0.01:
+			continue
+		if not is_nan(previous_time) and absf(sample_time - previous_time) < 0.0000001:
+			continue
+		previous_time = sample_time
+		if _is_rectangle_boundary(sample_time, map_obstacles):
+			var bounds_before := _obstacle_bounds_exact(sample_time, map_obstacles, -1)
+			var bounds_after := _obstacle_bounds_exact(sample_time, map_obstacles, 1)
+			top.append(Vector2(x, rect.position.y + bounds_before.x * rect.size.y))
+			bottom.append(Vector2(x, rect.end.y - (1.0 - bounds_before.y) * rect.size.y))
+			top.append(Vector2(x, rect.position.y + bounds_after.x * rect.size.y))
+			bottom.append(Vector2(x, rect.end.y - (1.0 - bounds_after.y) * rect.size.y))
+		else:
+			var bounds := _obstacle_bounds_exact(sample_time, map_obstacles)
+			top.append(Vector2(x, rect.position.y + bounds.x * rect.size.y))
+			bottom.append(Vector2(x, rect.end.y - (1.0 - bounds.y) * rect.size.y))
+	var wall_top: Array[PackedVector2Array] = []
+	var wall_bottom: Array[PackedVector2Array] = []
+	var top_smooth := top
+	var bottom_smooth := bottom
+	_build_wall_rects(rect, top_smooth, true, wall_top)
+	_build_wall_rects(rect, bottom_smooth, false, wall_bottom)
+	_draw_stage_backdrop(rect)
+	_canvas.draw_rect(rect, TRACK_WALL_COLOR, true)
+	_track_fill_top = top_smooth
+	_track_fill_bottom = bottom_smooth
+	_fill_track_ribbon(top_smooth, bottom_smooth, TRACK_INTERIOR_COLOR)
+	for wall in wall_top:
+		_fill_wall_ribbon(wall, rect.position.y, TRACK_WALL_COLOR)
+	for wall in wall_bottom:
+		_fill_wall_ribbon(wall, rect.end.y, TRACK_WALL_COLOR)
+	for edge in [top_smooth, bottom_smooth]:
+		_canvas.draw_polyline(edge, Color(0.015, 0.02, 0.05, 0.96), 18.0, false)
+		_canvas.draw_polyline(edge, Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.24), 13.0, false)
+		_canvas.draw_polyline(edge, Color("7550b2"), 8.0, false)
+		_canvas.draw_polyline(edge, Color("fff0bd"), 1.5, false)
+	var ball_center := Vector2(rect.position.x + rect.size.x * 0.26, rect.get_center().y)
+	_draw_ball(ball_center, clampf(rect.size.y * 0.043, 8.0, 22.0))
+	return true
+
+
+func _draw_preview_corridor(rect: Rect2) -> void:
+	# Превью в меню выбора песни: полностью статично — кэшируем на размер.
+	var sig := "%.2f|%.2f|%.2f|%.2f" % [rect.position.x, rect.position.y, rect.size.x, rect.size.y]
+	if sig != _preview_sig:
+		_preview_sig = sig
+		_preview_top.clear()
+		_preview_bottom.clear()
+		_preview_top_smooth.clear()
+		_preview_bottom_smooth.clear()
+		_preview_wall_rects_top.clear()
+		_preview_wall_rects_bottom.clear()
+		var samples := 64
+		_preview_top.resize(samples + 1)
+		_preview_bottom.resize(samples + 1)
+		for i in range(samples + 1):
+			var u := float(i) / float(samples)
+			var x := rect.position.x + rect.size.x * u
+			var bounds := _preview_bounds(u * 18.0)
+			_preview_top[i] = Vector2(x, rect.position.y + bounds.x * rect.size.y)
+			_preview_bottom[i] = Vector2(x, rect.position.y + bounds.y * rect.size.y)
+		_preview_top_smooth.append_array(_preview_top)
+		_preview_bottom_smooth.append_array(_preview_bottom)
+		_build_wall_rects(rect, _preview_top_smooth, true, _preview_wall_rects_top)
+		_build_wall_rects(rect, _preview_bottom_smooth, false, _preview_wall_rects_bottom)
+	_draw_stage_backdrop(rect)
+	var wall_color := TRACK_WALL_COLOR
+	_canvas.draw_rect(rect, TRACK_WALL_COLOR, true)
+	_fill_track_ribbon(_preview_top_smooth, _preview_bottom_smooth, TRACK_INTERIOR_COLOR)
+	for wall_polygon in _preview_wall_rects_top:
+		_fill_wall_ribbon(wall_polygon, rect.position.y, wall_color)
+	for wall_polygon in _preview_wall_rects_bottom:
+		_fill_wall_ribbon(wall_polygon, rect.end.y, wall_color)
+	for edge in [_preview_top_smooth, _preview_bottom_smooth]:
+		_canvas.draw_polyline(edge, Color(0.015, 0.02, 0.05, 0.96), 18.0, false)
+		_canvas.draw_polyline(edge, Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.24), 13.0, false)
+		_canvas.draw_polyline(edge, Color("7550b2"), 8.0, false)
+		_canvas.draw_polyline(edge, Color("fff0bd"), 1.5, false)
 
 
 func _draw_ball(center: Vector2, radius: float) -> void:
-	# Глянцевый золотой шарик: тёмный ободок, золотая заливка, блик и контровой свет.
-	draw_circle(center + Vector2(2.0, 3.0), radius + 2.0, Color(0.22, 0.15, 0.02, 0.9), true, -1.0, true)
-	draw_circle(center, radius, Color("c8961f"), true, -1.0, true)
-	draw_circle(center + Vector2(-radius * 0.06, -radius * 0.08), radius * 0.86, Color("e8bb3c"), true, -1.0, true)
-	draw_circle(center + Vector2(-radius * 0.2, -radius * 0.24), radius * 0.52, Color("f8d768"), true, -1.0, true)
-	draw_arc(center, radius - 1.5, 0.0, TAU, 64, Color("8f6a14"), 2.0, true)
-	draw_arc(center, radius - 3.5, -2.7, 1.4, 48, Color("fff2b0"), 3.0, true)
-	draw_circle(center + Vector2(-radius * 0.34, -radius * 0.38), radius * 0.2, Color("fffbe6"), true, -1.0, true)
-	draw_circle(center + Vector2(-radius * 0.46, -radius * 0.52), radius * 0.08, Color.WHITE, true, -1.0, true)
+	# Свечение и блики — только визуальные слои; игровой радиус и столкновения не меняются.
+	var aura := 0.06 + _voice_strength() * 0.09
+	var pulse := 1.0 + sin(ambient_time * 2.4) * 0.025 + _voice_strength() * 0.045
+	var visual_radius := radius * pulse
+	_canvas.draw_circle(center, visual_radius * 1.9, Color(GOLD.r, GOLD.g, GOLD.b, aura * 0.42), true, -1.0, true)
+	_canvas.draw_circle(center, visual_radius * 1.45, Color(CYAN.r, CYAN.g, CYAN.b, aura * 0.52), true, -1.0, true)
+	_canvas.draw_circle(center + Vector2(3.0, 5.0), visual_radius + 3.0, Color(0.04, 0.05, 0.13, 0.98), true, -1.0, true)
+	_canvas.draw_circle(center, visual_radius, Color("b78019"), true, -1.0, true)
+	_canvas.draw_circle(center + Vector2(-visual_radius * 0.06, -visual_radius * 0.08), visual_radius * 0.86, Color("ffd65c"), true, -1.0, true)
+	_canvas.draw_circle(center + Vector2(visual_radius * 0.04, visual_radius * 0.18), visual_radius * 0.66, Color(0.98, 0.66, 0.12, 0.22), true, -1.0, true)
+	_canvas.draw_circle(center + Vector2(-visual_radius * 0.2, -visual_radius * 0.24), visual_radius * 0.52, Color("ffe998"), true, -1.0, true)
+	_canvas.draw_arc(center, visual_radius - 1.5, 0.0, TAU, 64, Color("8f6a14"), 2.0, true)
+	_canvas.draw_arc(center, visual_radius - 3.5, -2.7, 1.4, 48, Color("fff7d4"), 3.0, true)
+	_canvas.draw_circle(center + Vector2(-visual_radius * 0.34, -visual_radius * 0.38), visual_radius * 0.2, Color("fffbe6"), true, -1.0, true)
+	_canvas.draw_circle(center + Vector2(-visual_radius * 0.46, -visual_radius * 0.52), visual_radius * 0.08, Color.WHITE, true, -1.0, true)
 
 
 func _draw_voice_meter(field: Rect2) -> void:
-	var box := Rect2(field.position + Vector2(12, 11), Vector2(214, 40))
-	draw_rect(box, Color(0.07, 0.075, 0.09, 0.96), true)
-	draw_rect(box, BORDER, false, 1.0)
-	var label := "ГОЛОС" if settings.voice_enabled else "КЛАВИАТУРА"
-	draw_string(font, box.position + Vector2(10, 25), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, GOLD if mic_live else MUTED)
-	var meter := Rect2(box.position + Vector2(92, 15), Vector2(108, 10))
-	draw_rect(meter, Color("363741"), true)
+	var box := Rect2(field.position + Vector2(20, 18), Vector2(286, 62))
 	var value := _voice_strength()
+	var signal_color := CYAN if mic_live else (CORAL if mic_attempted else GOLD)
+	_canvas.draw_rect(box.grow(4.0), Color(signal_color.r, signal_color.g, signal_color.b, 0.06), true, -1.0, 16.0)
+	_canvas.draw_rect(box, Color("0b1020"), true, -1.0, 12.0)
+	_canvas.draw_rect(box, Color("35415e"), false, 1.0, 12.0)
+	_canvas.draw_circle(box.position + Vector2(20, 20), 5.0, signal_color)
+	_canvas.draw_string(font, box.position + Vector2(34, 24), "МИКРОФОН" if settings.voice_enabled else "КЛАВИАТУРА", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, PAPER)
+	var state := "СИГНАЛ ЕСТЬ" if mic_live else ("НЕТ СИГНАЛА" if mic_attempted else "ГОТОВ")
+	_canvas.draw_string(font, box.position + Vector2(34, 43), state, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, signal_color)
+	var meter := Rect2(box.position + Vector2(157, 21), Vector2(108, 12))
+	_canvas.draw_rect(meter, Color("252a3c"), true, -1.0, 6.0)
 	if value > 0.0:
-		draw_rect(Rect2(meter.position, Vector2(meter.size.x * value, meter.size.y)), GOLD, true)
-	if settings.voice_enabled and not mic_live:
-		draw_circle(Vector2(box.end.x - 12, box.position.y + 12), 4.0, CORAL)
+		var filled := Rect2(meter.position, Vector2(meter.size.x * value, meter.size.y))
+		_canvas.draw_rect(filled.grow(2.0), Color(signal_color.r, signal_color.g, signal_color.b, 0.12), true, -1.0, 7.0)
+		_canvas.draw_rect(filled, signal_color, true, -1.0, 5.0)
+	for i in range(1, 5):
+		var mark_x := meter.position.x + meter.size.x * float(i) / 5.0
+		_canvas.draw_line(Vector2(mark_x, meter.position.y + 2.0), Vector2(mark_x, meter.end.y - 2.0), Color("101321"), 1.0)
 
 
 func _overlay(title: String, kicker: String, subtitle: String) -> void:
 	var size := get_viewport_rect().size
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.78))
+	_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(0.02, 0.02, 0.04, 0.78))
 	_center_text(kicker, Vector2(size.x * 0.5, size.y * 0.5 - 66), 12, GOLD)
 	_center_text(title, Vector2(size.x * 0.5, size.y * 0.5), 50, PAPER)
 	_center_text(subtitle, Vector2(size.x * 0.5, size.y * 0.5 + 56), 14, MUTED)
@@ -1120,35 +2278,103 @@ func _overlay(title: String, kicker: String, subtitle: String) -> void:
 func _draw_result(size: Vector2) -> void:
 	_header(size)
 	var won := mode == "win"
-	_center_text("УРОВЕНЬ ПРОЙДЕН" if won else "ЗАЕЗД ОКОНЧЕН", Vector2(size.x * 0.5, size.y * 0.5 - 104), 13, GOLD if won else CORAL)
-	_center_text("КРАСИВО!" if won else "ПРЕПЯТСТВИЕ!", Vector2(size.x * 0.5, size.y * 0.5 - 46), 42, PAPER)
-	_center_text("Пройдено секций: %d" % score, Vector2(size.x * 0.5, size.y * 0.5 + 8), 17, MUTED)
-	_button("retry", Rect2(size.x * 0.5 - 150, size.y * 0.5 + 63, 140, 45), "ЕЩЁ РАЗ", true)
-	_button("result_menu", Rect2(size.x * 0.5 + 10, size.y * 0.5 + 63, 140, 45), "В РЕДАКТОР" if pause_from_editor else "В МЕНЮ")
+	var center := Vector2(size.x * 0.5, size.y * 0.5)
+	var enter := clampf(result_intro_progress, 0.0, 1.0)
+	var eased := 1.0 - pow(1.0 - enter, 3.0)
+	var panel_size := Vector2(minf(720.0, size.x - 64.0), minf(390.0, size.y - 180.0))
+	panel_size.y *= lerpf(0.92, 1.0, eased)
+	var panel := Rect2(center - panel_size * 0.5, panel_size)
+	if result_intro_progress < 1.0:
+		panel.position.y += (1.0 - eased) * 24.0
+	var accent := GOLD if won else CORAL
+	_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(0.008, 0.01, 0.028, 0.16 + (1.0 - eased) * 0.26))
+	_draw_glass_card(panel, accent)
+	_canvas.draw_circle(Vector2(center.x - panel_size.x * 0.34, center.y - 24.0), 116.0, Color(accent.r, accent.g, accent.b, 0.045 * eased))
+	_canvas.draw_circle(Vector2(center.x + panel_size.x * 0.34, center.y + 36.0), 98.0, Color(VIOLET.r, VIOLET.g, VIOLET.b, 0.045 * eased))
+	var icon_center := Vector2(center.x, panel.position.y + 54.0)
+	_canvas.draw_circle(icon_center, 19.0, Color(accent.r, accent.g, accent.b, 0.12))
+	_canvas.draw_circle(icon_center, 11.0, Color("14182b"))
+	_canvas.draw_arc(icon_center, 13.0, 0.0, TAU, 48, Color(accent.r, accent.g, accent.b, 0.9), 2.0, true)
+	if won:
+		_canvas.draw_line(icon_center + Vector2(-6, 0), icon_center + Vector2(-1, 6), accent, 2.5, true)
+		_canvas.draw_line(icon_center + Vector2(-1, 6), icon_center + Vector2(7, -6), accent, 2.5, true)
+	else:
+		_canvas.draw_line(icon_center + Vector2(-5, -5), icon_center + Vector2(5, 5), accent, 2.5, true)
+		_canvas.draw_line(icon_center + Vector2(5, -5), icon_center + Vector2(-5, 5), accent, 2.5, true)
+	_center_text("УРОВЕНЬ ПРОЙДЕН" if won else "ЗАЕЗД ОКОНЧЕН", Vector2(center.x, panel.position.y + 92.0), 12, accent)
+	_center_text("КРАСИВО!" if won else "ПРЕПЯТСТВИЕ!", Vector2(center.x, panel.position.y + 150.0), 42, PAPER)
+	var result_detail := "Ты покорил трассу!" if won else "Пройдено участков: %d" % score
+	_center_text(result_detail, Vector2(center.x, panel.position.y + 202.0), 17, MUTED)
+	var progress_width := minf(360.0, panel_size.x * 0.60)
+	var progress_rect := Rect2(center.x - progress_width * 0.5, panel.position.y + 238.0, progress_width, 5.0)
+	_canvas.draw_rect(progress_rect, Color("30354d"), true, -1.0, 3.0)
+	var progress_fraction := 1.0 if won else clampf(float(score) / maxf(float(obstacles.size()), 1.0), 0.0, 1.0)
+	_canvas.draw_rect(Rect2(progress_rect.position, Vector2(progress_width * progress_fraction, progress_rect.size.y)), accent, true, -1.0, 3.0)
+	var buttons_y := panel.end.y - 86.0
+	_button("retry", Rect2(center.x - 154.0, buttons_y, 145.0, 48.0), "ЕЩЁ РАЗ", true)
+	_button("result_menu", Rect2(center.x + 9.0, buttons_y, 145.0, 48.0), "В РЕДАКТОР" if pause_from_editor else "В МЕНЮ")
+
+
+func _draw_glass_card(rect: Rect2, accent: Color) -> void:
+	_canvas.draw_rect(rect, Color("11172a"))
+	_canvas.draw_rect(Rect2(rect.position.x + 2.0, rect.position.y + 2.0, rect.size.x - 4.0, rect.size.y * 0.48), Color("1a2138"))
+	result_glass_stylebox.border_color = Color(accent.r, accent.g, accent.b, 0.60)
+	_canvas.draw_style_box(result_glass_stylebox, rect)
+	_canvas.draw_line(rect.position + Vector2(20, 2), Vector2(rect.end.x - 20, rect.position.y + 2), Color(0.88, 0.93, 1.0, 0.26), 1.0, true)
 
 
 func _panel(rect: Rect2, color := PANEL) -> void:
-	draw_rect(rect, color, true, -1.0, 12.0)
-	draw_rect(rect, BORDER, false, 1.0, 12.0)
+	var style := panel_stylebox if panel_stylebox != null else StyleBoxFlat.new()
+	style.bg_color = color
+	_canvas.draw_style_box(style, rect)
 	if rect.has_point(get_local_mouse_position()):
-		draw_rect(rect, Color(1, 1, 1, 0.04), true, -1.0, 12.0)
+		_canvas.draw_rect(rect, Color(1, 1, 1, 0.035), true, -1.0, 12.0)
 
 
 func _button(id: String, rect: Rect2, label: String, accent := false) -> void:
-	var fill := GOLD if accent else (PANEL_HOVER if rect.has_point(get_local_mouse_position()) else Color("20212b"))
-	draw_rect(rect, fill, true, -1.0, 9.0)
-	draw_rect(rect, Color("a68c47") if accent else BORDER, false, 1.0, 9.0)
+	var hovered := rect.has_point(get_local_mouse_position())
+	var pressed := Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and hovered
+	var fill := GOLD if accent else (button_hover_stylebox.bg_color if hovered else button_stylebox.bg_color)
+	var border := Color("fff0bd") if accent else (VIOLET if hovered else button_stylebox.border_color)
+	if pressed:
+		fill = Color("e9b946") if accent else Color("20243a")
+	var style := accent_stylebox if accent else (button_hover_stylebox if hovered or pressed else button_stylebox)
+	style.bg_color = fill
+	style.border_color = border
+	_canvas.draw_style_box(style, rect)
 	_center_text(label, rect.get_center(), 13, BACKGROUND if accent else PAPER)
 	_add_hit(id, rect)
 
 
 func _add_hit(id: String, rect: Rect2) -> void:
+	if _in_editor_layer == "corridor":
+		_editor_layer_hits[id] = rect
+		return
+	elif _in_editor_layer == "static":
+		_editor_static_hits[id] = rect
+		return
+	elif _in_editor_layer == "overlay":
+		_editor_overlay_hits[id] = rect
+		return
 	hitboxes[id] = rect
 
 
-func _center_text(value: String, center: Vector2, size: int, color: Color) -> void:
+func _text_width(value: String, size: int) -> float:
+	# Размер строки — дорогой вызов, поэтому кэшируем по (текст, кегль).
+	var key := "%d|%s" % [size, value]
+	var cached: Variant = _text_width_cache.get(key)
+	if cached != null:
+		return cached
 	var width := font.get_string_size(value, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
-	draw_string(font, Vector2(center.x - width * 0.5, center.y + size * 0.34), value, HORIZONTAL_ALIGNMENT_LEFT, -1, size, color)
+	if _text_width_cache.size() > 512:
+		_text_width_cache.clear()
+	_text_width_cache[key] = width
+	return width
+
+
+func _center_text(value: String, center: Vector2, size: int, color: Color) -> void:
+	var width := _text_width(value, size)
+	_canvas.draw_string(font, Vector2(center.x - width * 0.5, center.y + size * 0.34), value, HORIZONTAL_ALIGNMENT_LEFT, -1, size, color)
 
 
 func _ellipsize(value: String, max_chars: int) -> String:
@@ -1211,12 +2437,30 @@ func _sync_editor_lines_from_text() -> void:
 
 
 func _built_timed_lyrics() -> Array[Dictionary]:
+	# Кэш по hash(editor_lyrics) (считается в C++): вызывается каждый кадр из отрисовки.
+	var sig := editor_lyrics.hash()
+	if sig == _lyric_timed_hash:
+		return _lyric_timed_cache
+	_lyric_timed_hash = sig
 	var timed: Array[Dictionary] = []
 	for line in editor_lyrics:
 		if float(line.time) >= 0.0:
 			timed.append({"time": float(line.time), "text": str(line.text)})
 	timed.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a.time) < float(b.time))
+	_lyric_timed_cache = timed
 	return timed
+
+
+var _lyric_timed_hash := -1
+var _lyric_now_sig := ""
+var _lyric_now_text := ""
+var _lyric_next_sig := ""
+var _lyric_next_text := ""
+
+
+func _lyrics_state_sig() -> int:
+	# Сигнатура состояния текста: hash(lyrics) + режим + сдвиг.
+	return lyrics.hash() ^ (mode.hash() << 1) ^ int(float(settings.lyric_offset) * 1000.0)
 
 
 func _editor_mark_line() -> void:
@@ -1236,6 +2480,7 @@ func _editor_mark_line() -> void:
 func _sync_editor_selection() -> void:
 	if editor_text_edit == null:
 		return
+	editor_list_manual_scroll = false
 	var clean_lines := _editor_clean_lines()
 	if editor_lyric_line < 0 or editor_lyric_line >= clean_lines.size():
 		return
@@ -1317,10 +2562,11 @@ func _open_map_editor() -> void:
 		editor_playing = false
 	if _song_version(str(tracks[selected_song].title)) == "minus":
 		var plus_index := _paired_song_index(selected_song, "plus")
-		if _song_version(str(tracks[plus_index].title)) != "plus":
+		if not _track_has_version(plus_index, "plus"):
 			_show_notice("Не найдена плюсовая версия песни для создания карты")
 			return
 		selected_song = plus_index
+	playback_version = "plus"
 	if music.playing:
 		music.stop()
 	music_clock_active = false
@@ -1388,6 +2634,7 @@ func _start_editor_audio(track_index := -1) -> void:
 		audio_time = audio_start
 	music.play(audio_time)
 	elapsed = audio_time
+	_editor_view_time_cache = elapsed
 	_start_music_clock(elapsed)
 	editor_playing = true
 
@@ -1444,7 +2691,12 @@ func _obstacle_envelope(shape: String, progress: float) -> float:
 	match shape:
 		"trapezoid": return minf(1.0, minf(p / 0.22, (1.0 - p) / 0.22))
 		"rectangle": return 1.0
-		"dome": return sqrt(maxf(0.0, 1.0 - pow(p * 2.0 - 1.0, 2.0)))
+		"dome":
+			if p < 0.25:
+				return p / 0.25 * 0.72
+			if p < 0.75:
+				return 0.72
+			return (1.0 - p) / 0.25 * 0.72
 		_: return 1.0 - absf(p * 2.0 - 1.0)
 
 
@@ -1465,9 +2717,11 @@ func _editor_clicked(id: String) -> void:
 		editor_song_picker = not editor_song_picker
 		editor_import_picker = false
 		editor_song_scroll = clampi(selected_song, 0, maxi(0, tracks.size() - 1))
+		editor_song_hover_index = selected_song
 		return
 	if id == "editor_song_picker_close":
 		editor_song_picker = false
+		editor_song_hover_index = -1
 		return
 	if id == "editor_import":
 		_open_import_picker()
@@ -1493,6 +2747,7 @@ func _editor_clicked(id: String) -> void:
 		_editor_cycle_song(1)
 		return
 	if id.begins_with("editor_pick_song_"):
+		editor_song_hover_index = int(id.trim_prefix("editor_pick_song_"))
 		_open_song_for_editor(int(id.trim_prefix("editor_pick_song_")))
 		return
 	if id == "editor_song_scroll_up":
@@ -1548,6 +2803,7 @@ func _editor_clicked(id: String) -> void:
 				music.stop()
 				music_clock_active = false
 				editor_playing = false
+				_editor_view_time_cache = elapsed
 			else:
 				_start_editor_audio()
 		"editor_start_minus", "editor_start_plus":
@@ -1556,10 +2812,6 @@ func _editor_clicked(id: String) -> void:
 			_editor_set_start_time(elapsed)
 		"editor_start_clear":
 			_editor_set_start_time(0.0)
-		"editor_trim_mark_start":
-			_set_editor_trim(elapsed, editor_trim_end)
-		"editor_trim_mark_end":
-			_set_editor_trim(editor_trim_start, elapsed)
 		"editor_trim_timeline":
 			var trim_fraction := clampf((get_local_mouse_position().x - editor_trim_rect.position.x) / maxf(1.0, editor_trim_rect.size.x), 0.0, 1.0)
 			var trim_time := trim_fraction * duration
@@ -1608,23 +2860,23 @@ func _editor_clicked(id: String) -> void:
 		"editor_add_lyric": _editor_mark_line()
 		"editor_save_lyrics":
 			_save_editor_lyrics()
-		"editor_distribute_lyrics":
-			_distribute_editor_lyrics()
 		"editor_test":
 			_start_map_test()
 
 
 func _start_map_test() -> void:
-	# Карту размечаем под плюсовую версию, а играем на связанной минусовой.
 	if tracks.is_empty():
 		return
-	var play_index := _paired_song_index(selected_song, "minus")
-	if play_index == selected_song and _song_version(str(tracks[selected_song].title)) != "minus":
-		_show_notice("Добавь минусовую версию песни, чтобы играть карту")
-		return
-	if _song_version(str(tracks[play_index].title)) != "minus":
-		_show_notice("Не найдена минусовая версия песни для этой карты")
-		return
+	var play_index := _paired_song_index(selected_song, playback_version)
+	if not _track_has_version(play_index, playback_version):
+		var fallback_version := "plus" if playback_version == "minus" else "minus"
+		var fallback_index := _paired_song_index(selected_song, fallback_version)
+		if _track_has_version(fallback_index, fallback_version):
+			playback_version = fallback_version
+			play_index = fallback_index
+		else:
+			play_index = selected_song
+			playback_version = "minus" if _song_version(str(tracks[selected_song].title)) == "minus" else "plus"
 	if editor_playing:
 		elapsed = _music_time()
 		music.stop()
@@ -1663,23 +2915,13 @@ func _start_map_test() -> void:
 	pause_from_editor = true
 	pause_menu = false
 	pause_settings = false
+	_editor_layer_corridor.visible = false
+	_editor_layer_static.visible = false
+	_editor_layer_overlay.visible = false
+	editor_playhead_line.visible = false
 	mode = "game"
 	is_paused = false
 	_resume_music_clock()
-
-
-func _distribute_editor_lyrics() -> void:
-	var clean_lines := _editor_clean_lines()
-	if clean_lines.is_empty():
-		_show_notice("Сначала вставь текст песни в поле слева")
-		return
-	editor_lyric_text = editor_text_edit.text
-	editor_lyrics.clear()
-	var step := duration / float(clean_lines.size())
-	for i in range(clean_lines.size()):
-		editor_lyrics.append({"time": step * float(i), "text": clean_lines[i]})
-	lyrics = _built_timed_lyrics()
-	_show_notice("Строки распределены по длительности песни — при необходимости поправь время")
 
 
 func _save_editor_lyrics() -> void:
@@ -1693,12 +2935,12 @@ func _save_editor_lyrics() -> void:
 		if float(line.time) >= 0.0:
 			timed_count += 1
 	if timed_count == 0:
-		_show_notice("Отметь хотя бы одну строку по очереди под песню или нажми «Распределить»")
+		_show_notice("Отметь хотя бы одну строку по очереди под песню")
 		return
 	lyrics = _built_timed_lyrics()
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(USER_SONGS_DIR))
 	var basename := str(tracks[selected_song].id).get_basename()
-	var path := USER_SONGS_DIR.path_join(basename + ".lrc")
+	var path := USER_SONGS_DIR.path_join(_song_pair_key(basename) + ".lrc")
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		_show_notice("Не удалось сохранить текст песни")
@@ -1711,10 +2953,9 @@ func _save_editor_lyrics() -> void:
 	for i in range(tracks.size()):
 		if str(tracks[i].id) == str(item.id): index = i
 	if index >= 0:
-		tracks[index].lyrics = path
-		var related_index := _paired_song_index(index, "minus")
-		if related_index >= 0 and related_index < tracks.size():
-			tracks[related_index].lyrics = path
+		for related_index in range(tracks.size()):
+			if _song_pair_key(str(tracks[related_index].title)) == _song_pair_key(str(item.title)):
+				tracks[related_index].lyrics = path
 	_show_notice("Текст сохранён: размечено строк — %d" % timed_count)
 
 
@@ -1727,6 +2968,8 @@ func _save_map_document() -> bool:
 		return false
 	file.store_string(JSON.stringify(_build_map_document(), "\t"))
 	file.close()
+	_map_doc_cache_key = ""
+	_map_doc_cache = {}
 	var related_index := _paired_song_index(selected_song, "minus")
 	if related_index >= 0 and related_index < tracks.size() and related_index != selected_song:
 		var alias_path := USER_MAPS_DIR.path_join("%s.json" % str(hash(str(tracks[related_index].id))))
@@ -1813,6 +3056,24 @@ func _paired_song_index(index: int, version: String) -> int:
 	return fallback
 
 
+func _track_has_version(index: int, version: String) -> bool:
+	if index < 0 or index >= tracks.size():
+		return false
+	var actual_version := _song_version(str(tracks[index].title))
+	return actual_version == version or actual_version.is_empty()
+
+
+func _song_group_indices() -> Array[int]:
+	var result: Array[int] = []
+	var seen: Array[String] = []
+	for i in range(tracks.size()):
+		var key := _song_pair_key(str(tracks[i].title))
+		if not seen.has(key):
+			seen.append(key)
+			result.append(i)
+	return result
+
+
 func _parse_map_document(text: String) -> Dictionary:
 	# Возвращает {"obstacles": Array, "start_time": float, "lyrics": Array} или пустой словарь,
 	# если файл не является картой. Понимает и новый формат (объект), и старый (просто список выступов).
@@ -1843,30 +3104,38 @@ func _parse_map_document(text: String) -> Dictionary:
 
 
 func _map_document_for_song(song_id: String) -> Dictionary:
+	var cache_key := song_id
+	if cache_key == _map_doc_cache_key:
+		return _map_doc_cache
 	var path := _map_path(song_id)
 	if not FileAccess.file_exists(path):
 		path = _legacy_map_path(song_id)
 	if not FileAccess.file_exists(path):
-		return {}
+		_map_doc_cache_key = cache_key
+		_map_doc_cache = {}
+		return _map_doc_cache
 	var document := _parse_map_document(FileAccess.get_file_as_string(path))
 	if document.has("duration"):
 		for track in tracks:
-			if str(track.id) == song_id:
-				var track_length := float(track.duration)
-				var chart_length := float(document.duration)
-				if chart_length > 0.0 and absf(track_length - chart_length) > 0.5:
-					var ratio := track_length / chart_length
-					for obstacle in document.get("obstacles", []):
-						obstacle.time = float(obstacle.time) * ratio
-						obstacle.width = float(obstacle.width) * ratio
-					for line in document.get("lyrics", []):
-						line.time = float(line.time) * ratio
-					document.start_time = float(document.get("start_time", 0.0)) * ratio
-					document.trim_start = float(document.get("trim_start", 0.0)) * ratio
-					document.trim_end = float(document.get("trim_end", chart_length)) * ratio
-					document.duration = track_length
-				break
-	return document
+			if str(track.id) != song_id:
+				continue
+			var track_length := float(track.duration)
+			var chart_length := float(document.duration)
+			if chart_length > 0.0 and absf(track_length - chart_length) > 0.5:
+				var ratio := track_length / chart_length
+				for obstacle in document.get("obstacles", []):
+					obstacle.time = float(obstacle.time) * ratio
+					obstacle.width = float(obstacle.width) * ratio
+				for line in document.get("lyrics", []):
+					line.time = float(line.time) * ratio
+				document.start_time = float(document.get("start_time", 0.0)) * ratio
+				document.trim_start = float(document.get("trim_start", 0.0)) * ratio
+				document.trim_end = float(document.get("trim_end", chart_length)) * ratio
+				document.duration = track_length
+			break
+	_map_doc_cache_key = cache_key
+	_map_doc_cache = document
+	return _map_doc_cache
 
 
 func _load_map_trim(song_id: String, song_length: float) -> Vector2:
@@ -2003,10 +3272,17 @@ func _start_game() -> void:
 		_go_songs()
 		return
 	selected_song = clampi(selected_song, 0, tracks.size() - 1)
-	var play_index := _paired_song_index(selected_song, "minus")
-	if play_index == selected_song and _song_version(str(tracks[selected_song].title)) == "plus":
-		_show_notice("Для этой песни не найдена минусовая версия")
-		return
+	var requested_version := playback_version
+	var play_index := _paired_song_index(selected_song, requested_version)
+	if not _track_has_version(play_index, requested_version):
+		var fallback_version := "plus" if requested_version == "minus" else "minus"
+		var fallback_index := _paired_song_index(selected_song, fallback_version)
+		if _track_has_version(fallback_index, fallback_version):
+			playback_version = fallback_version
+			play_index = fallback_index
+		else:
+			play_index = selected_song
+			playback_version = "minus" if _song_version(str(tracks[selected_song].title)) == "minus" else "plus"
 	selected_song = play_index
 	var item: Dictionary = tracks[selected_song]
 	var stream := _load_audio(str(item.audio))
@@ -2062,6 +3338,7 @@ func _seek_game(new_time: float) -> void:
 
 
 func _finish(won: bool) -> void:
+	result_intro_progress = 0.0
 	mode = "win" if won else "crash"
 	music.stop()
 	music.stream_paused = false
@@ -2129,6 +3406,117 @@ func _build_corridor() -> void:
 		corridor.append(Vector2(top_depth, 1.0 - bottom_depth))
 
 
+func _add_obstacle_corner_times(sample_times: Array[float], obstacle: Dictionary) -> void:
+	for point in _obstacle_profile(obstacle):
+		sample_times.append(point.x)
+
+
+func _is_rectangle_boundary(t: float, source_obstacles: Array) -> bool:
+	for obstacle in source_obstacles:
+		if str(obstacle.get("shape", "triangle")) != "rectangle":
+			continue
+		var start_time := float(obstacle.get("time", 0.0))
+		var end_time := start_time + maxf(float(obstacle.get("width", 0.0)), 0.001)
+		if absf(t - start_time) <= 0.0000001 or absf(t - end_time) <= 0.0000001:
+			return true
+	return false
+
+
+func _obstacle_profile(obstacle: Dictionary) -> Array[Vector2]:
+	# Кусочно-линейный профиль выступа в координатах (время, глубина).
+	# Одинаковые опорные точки используются и для отрисовки, и для поиска стыков.
+	var start_time := float(obstacle.get("time", 0.0))
+	var width := maxf(float(obstacle.get("width", 0.0)), 0.001)
+	var depth := float(obstacle.get("depth", 0.0))
+	var shape := str(obstacle.get("shape", "triangle"))
+	var knots: Array[Vector2] = []
+	match shape:
+		"rectangle":
+			knots = [Vector2(0.0, 1.0), Vector2(1.0, 1.0)]
+		"trapezoid":
+			knots = [Vector2(0.0, 0.0), Vector2(0.22, 1.0), Vector2(0.78, 1.0), Vector2(1.0, 0.0)]
+		"dome":
+			knots = [Vector2(0.0, 0.0), Vector2(0.25, 0.72), Vector2(0.75, 0.72), Vector2(1.0, 0.0)]
+		_:
+			knots = [Vector2(0.0, 0.0), Vector2(0.5, 1.0), Vector2(1.0, 0.0)]
+	var profile: Array[Vector2] = []
+	for knot in knots:
+		profile.append(Vector2(start_time + knot.x * width, knot.y * depth))
+	return profile
+
+
+func _add_obstacle_intersection_times(sample_times: Array[float], source_obstacles: Array, visible_start: float, visible_end: float) -> void:
+	# Огибающая max() меняет линейный сегмент ровно в пересечении двух профилей.
+	# Добавляем эти вершины явно, иначе экранная сетка приближает их разными точками
+	# на соседних кадрах и наклонные стыки начинают «ползти»/зигзагать.
+	for i in range(source_obstacles.size()):
+		var obstacle_a: Dictionary = source_obstacles[i]
+		var side_a := str(obstacle_a.get("side", "top"))
+		var start_a := float(obstacle_a.get("time", 0.0))
+		var end_a := start_a + maxf(float(obstacle_a.get("width", 0.0)), 0.001)
+		if end_a < visible_start or start_a > visible_end:
+			continue
+		var profile_a := _obstacle_profile(obstacle_a)
+		for j in range(i + 1, source_obstacles.size()):
+			var obstacle_b: Dictionary = source_obstacles[j]
+			if str(obstacle_b.get("side", "top")) != side_a:
+				continue
+			var start_b := float(obstacle_b.get("time", 0.0))
+			var end_b := start_b + maxf(float(obstacle_b.get("width", 0.0)), 0.001)
+			var pair_start := maxf(start_a, start_b)
+			var pair_end := minf(end_a, end_b)
+			if pair_end - pair_start <= 0.0000001 or pair_end < visible_start or pair_start > visible_end:
+				continue
+			var profile_b := _obstacle_profile(obstacle_b)
+			for segment_a in range(profile_a.size() - 1):
+				var a0 := profile_a[segment_a]
+				var a1 := profile_a[segment_a + 1]
+				var slope_a := (a1.y - a0.y) / (a1.x - a0.x)
+				for segment_b in range(profile_b.size() - 1):
+					var b0 := profile_b[segment_b]
+					var b1 := profile_b[segment_b + 1]
+					var overlap_start := maxf(a0.x, b0.x)
+					var overlap_end := minf(a1.x, b1.x)
+					if overlap_end - overlap_start <= 0.0000001:
+						continue
+					var slope_b := (b1.y - b0.y) / (b1.x - b0.x)
+					var slope_delta := slope_a - slope_b
+					if absf(slope_delta) <= 0.0000001:
+						continue
+					var intercept_a := a0.y - slope_a * a0.x
+					var intercept_b := b0.y - slope_b * b0.x
+					var intersection_time := (intercept_b - intercept_a) / slope_delta
+					if intersection_time <= overlap_start + 0.0000001 or intersection_time >= overlap_end - 0.0000001:
+						continue
+					var intersection_depth := slope_a * intersection_time + intercept_a
+					if intersection_depth > 0.000001:
+						sample_times.append(intersection_time)
+
+
+func _obstacle_bounds_exact(t: float, source_obstacles: Array, edge_side := 0) -> Vector2:
+	var top_depth := 0.0
+	var bottom_depth := 0.0
+	for obstacle in source_obstacles:
+		var start_time := float(obstacle.get("time", 0.0))
+		var width := maxf(float(obstacle.get("width", 0.0)), 0.001)
+		var local := t - start_time
+		if local < 0.0 or local > width:
+			continue
+		if (absf(local) <= 0.0000001 and edge_side < 0) or (absf(local - width) <= 0.0000001 and edge_side > 0):
+			if str(obstacle.get("shape", "triangle")) == "rectangle":
+				continue
+		var depth := float(obstacle.get("depth", 0.0)) * clampf(_obstacle_envelope(str(obstacle.get("shape", "triangle")), local / width), 0.0, 1.0)
+		if str(obstacle.get("side", "top")) == "top":
+			top_depth = maxf(top_depth, depth)
+		else:
+			bottom_depth = maxf(bottom_depth, depth)
+	return Vector2(top_depth, 1.0 - bottom_depth)
+
+
+func _corridor_bounds_exact(t: float) -> Vector2:
+	return _obstacle_bounds_exact(t, obstacles)
+
+
 func _obstacle_at(t: float, y: float) -> bool:
 	# Пол и потолок (0 и 1) не считаются препятствием: верхняя граница коридора
 	# проверяется как выступ сверху (0 + глубина), а нижняя — как выступ снизу (1 - глубина).
@@ -2175,11 +3563,7 @@ func _scan_songs() -> void:
 			var path := USER_SONGS_DIR.path_join(name)
 			var stream := _load_audio(path)
 			var basename := name.get_basename()
-			var lrc := USER_SONGS_DIR.path_join(basename + ".lrc")
-			var txt := USER_SONGS_DIR.path_join(basename + ".txt")
-			var text_path := lrc if FileAccess.file_exists(lrc) else (txt if FileAccess.file_exists(txt) else "")
-			if not FileAccess.file_exists(lrc) and FileAccess.file_exists(SONGS_DIR.path_join(basename + ".lrc")):
-				text_path = SONGS_DIR.path_join(basename + ".lrc")
+			var text_path := _find_song_lyrics(basename)
 			var length := stream.get_length() if stream != null else 180.0
 			tracks.append({"id": name, "title": basename, "audio": path, "lyrics": text_path, "duration": length})
 		name = directory.get_next()
@@ -2193,6 +3577,32 @@ func _scan_songs() -> void:
 			if str(tracks[i].id) == previous_id: found = i
 		selected_song = clampi(found if found >= 0 else selected_song, 0, tracks.size() - 1)
 	_save_settings()
+
+
+func _find_song_lyrics(basename: String) -> String:
+	var candidates := [
+		USER_SONGS_DIR.path_join(basename + ".lrc"),
+		USER_SONGS_DIR.path_join(basename + ".txt"),
+		SONGS_DIR.path_join(basename + ".lrc"),
+		SONGS_DIR.path_join(basename + ".txt"),
+	]
+	for candidate in candidates:
+		if FileAccess.file_exists(candidate):
+			return candidate
+	var pair_key := _song_pair_key(basename)
+	var directory := DirAccess.open(USER_SONGS_DIR)
+	if directory != null:
+		directory.list_dir_begin()
+		var name := directory.get_next()
+		while not name.is_empty():
+			if not directory.current_is_dir() and name.get_extension().to_lower() in ["lrc", "txt"]:
+				var lyric_key := _song_pair_key(name.get_basename())
+				if lyric_key == pair_key or pair_key.ends_with(" - " + lyric_key):
+					directory.list_dir_end()
+					return USER_SONGS_DIR.path_join(name)
+			name = directory.get_next()
+		directory.list_dir_end()
+	return ""
 
 
 func _load_audio(path: String) -> AudioStream:
@@ -2286,18 +3696,42 @@ func _read_lyrics(path: String, song_length: float) -> Array[Dictionary]:
 	return result
 
 
+func _lyric_next() -> String:
+	# Ищем следующую строку; результат кэшируется по состоянию текста и кадру времени.
+	var sig := "%d|%d" % [_lyrics_state_sig(), int(elapsed * 20.0)]
+	if sig == _lyric_next_sig:
+		return _lyric_next_text
+	_lyric_next_sig = sig
+	var now_limit := elapsed + float(settings.lyric_offset)
+	var result := ""
+	for line in lyrics:
+		if float(line.time) > now_limit:
+			result = str(line.text)
+			break
+	_lyric_next_text = result
+	return result
+
+
 func _lyric_now() -> String:
+	# В редакторе текущая строка берётся из размеченных строк (только с временем).
 	if mode == "map_editor" and not editor_lyrics.is_empty():
+		var timed_lines := _built_timed_lyrics()
 		var editor_current := ""
-		for line in _built_timed_lyrics():
+		for line in timed_lines:
 			if float(line.time) <= elapsed: editor_current = str(line.text)
 			else: break
 		return editor_current
+	var sig := "%d|%d" % [_lyrics_state_sig(), int(elapsed * 20.0)]
+	if sig == _lyric_now_sig:
+		return _lyric_now_text
+	_lyric_now_sig = sig
+	var now_limit := elapsed + float(settings.lyric_offset)
 	var current := ""
 	for line in lyrics:
 		var line_time := float(line.time)
-		if line_time <= elapsed + float(settings.lyric_offset): current = str(line.text)
+		if line_time <= now_limit: current = str(line.text)
 		else: break
+	_lyric_now_text = current
 	return current
 
 
@@ -2305,7 +3739,7 @@ func _open_song_directory() -> void:
 	var path := ProjectSettings.globalize_path(SONGS_DIR)
 	DirAccess.make_dir_recursive_absolute(path)
 	OS.shell_open(path)
-	_show_notice("Имена пары должны совпадать: песня.mp3 и песня.lrc")
+	_show_notice("Версии: Название ПЛЮС.mp3 и Название МИНУС.mp3; карта и текст общие")
 
 
 func _on_files_dropped(files: PackedStringArray) -> void:
@@ -2429,10 +3863,16 @@ func _read_microphone(delta: float) -> void:
 	if mic_attempted and not mic_live:
 		mic_wait_elapsed += delta
 	if not mic_attempted:
+		mic_read_accumulator = 0.0
 		mic_level = move_toward(mic_level, 0.0, delta * 8.0)
 		mic_raw_level = 0.0
 		voice_level_smooth = move_toward(voice_level_smooth, 0.0, delta * 8.0)
 		return
+	mic_read_accumulator += delta
+	if mic_read_accumulator < 1.0 / 60.0:
+		return
+	var sample_delta := mic_read_accumulator
+	mic_read_accumulator = 0.0
 	var rms := -1.0
 	var frames := 0
 	if mic_capture != null and mic_player != null and mic_player.playing:
@@ -2454,12 +3894,12 @@ func _read_microphone(delta: float) -> void:
 		if not mic_signal_seen:
 			mic_signal_seen = true
 			_show_notice("Микрофон подключён — пой громче, чтобы поднять шарик")
-		mic_level = lerpf(mic_level, rms, 1.0 - exp(-delta * 22.0))
-		voice_level_smooth = lerpf(voice_level_smooth, mic_level, 1.0 - exp(-delta * 16.0))
+		mic_level = lerpf(mic_level, rms, 1.0 - exp(-sample_delta * 22.0))
+		voice_level_smooth = lerpf(voice_level_smooth, mic_level, 1.0 - exp(-sample_delta * 16.0))
 		# Автоматический шумовой порог: тянется к тишине и быстро замирает,
 		# когда в микрофон поют.
 		var target_floor := clampf(rms * 1.2, 0.001, 0.04)
-		var k := 1.0 - exp(-delta * (0.6 if rms < noise_floor * 2.0 else 0.05))
+		var k := 1.0 - exp(-sample_delta * (0.6 if rms < noise_floor * 2.0 else 0.05))
 		noise_floor = lerpf(noise_floor, target_floor, k)
 		if not mic_live:
 			mic_live = true
@@ -2497,6 +3937,9 @@ func _load_settings() -> void:
 	settings = default_settings.duplicate()
 	var config := ConfigFile.new()
 	if config.load(SETTINGS_FILE) != OK: return
+	playback_version = str(config.get_value("game", "playback_version", "minus"))
+	if playback_version not in ["minus", "plus"]:
+		playback_version = "minus"
 	for key in settings.keys():
 		settings[key] = config.get_value("game", key, settings[key])
 	settings.voice_enabled = bool(settings.voice_enabled)
@@ -2512,6 +3955,7 @@ func _save_settings() -> void:
 	var config := ConfigFile.new()
 	for key in settings.keys(): config.set_value("game", key, settings[key])
 	config.set_value("game", "selected_song_id", str(tracks[selected_song].id) if not tracks.is_empty() else "")
+	config.set_value("game", "playback_version", playback_version)
 	config.save(SETTINGS_FILE)
 
 
@@ -2575,6 +4019,18 @@ func _hitbox_contains_control(point: Vector2) -> bool:
 
 
 func _click(point: Vector2) -> void:
+	if mode == "map_editor" and (editor_song_picker or editor_import_picker):
+		for key in _editor_overlay_hits.keys():
+			if not (_editor_overlay_hits[key] as Rect2).has_point(point):
+				continue
+			var overlay_id := str(key)
+			if editor_import_picker and overlay_id.begins_with("editor_import_map_"):
+				var hovered_index := int(overlay_id.trim_prefix("editor_import_map_"))
+				if hovered_index != editor_import_hover_index:
+					continue
+			_editor_clicked(overlay_id)
+			queue_redraw()
+			return
 	for key in hitboxes.keys():
 		if not (hitboxes[key] as Rect2).has_point(point): continue
 		var id := str(key)
@@ -2598,6 +4054,14 @@ func _click(point: Vector2) -> void:
 					mode = "menu"
 				elif id == "add_song": _open_song_directory()
 				elif id == "start_selected": _start_game()
+				elif id == "play_minus" or id == "play_plus":
+					var requested_version := "minus" if id == "play_minus" else "plus"
+					var version_index := _paired_song_index(selected_song, requested_version)
+					if _track_has_version(version_index, requested_version):
+						playback_version = requested_version
+						_save_settings()
+					else:
+						_show_notice("Для этой песни нет %s-версии" % ("минусовой" if requested_version == "minus" else "плюсовой"))
 				elif id.begins_with("song_"):
 					selected_song = int(id.trim_prefix("song_"))
 					_save_settings()
@@ -2737,6 +4201,17 @@ func _toggle_pause() -> void:
 		_resume_music_clock()
 
 
+func _screen_uses_hover() -> bool:
+	match mode:
+		"menu", "songs", "settings", "win", "crash":
+			return true
+		"map_editor":
+			return true
+		"game", "countdown":
+			return pause_menu
+	return false
+
+
 func _input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
 		editor_drag_obstacle = -1
@@ -2750,6 +4225,16 @@ func _input(event: InputEvent) -> void:
 		obstacle.time = clampf(center_time - float(obstacle.width) * 0.5, 0.0, maxf(0.0, duration - float(obstacle.width)))
 		queue_redraw()
 		return
+	if event is InputEventMouseMotion:
+		# Перерисовка по движению мыши нужна только там, где есть hover-подсветка.
+		# В игровом заезде (без паузы) и при скрытых панелях не тратим кадры впустую.
+		if _screen_uses_hover() and event.position != _mouse_last_pos:
+			_mouse_last_pos = event.position
+			if mode == "map_editor":
+				_editor_layer_static.queue_redraw()
+				if editor_song_picker or editor_import_picker:
+					_editor_layer_overlay.queue_redraw()
+			queue_redraw()
 	if mode == "map_editor" and editor_text_edit != null and editor_text_edit.has_focus() and event is InputEventKey:
 		# В поле текста Enter отмечает выбранную строку, Esc выходит из редактора, остальные клавиши работают как обычно.
 		if event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
@@ -2772,10 +4257,11 @@ func _input(event: InputEvent) -> void:
 			editor_song_scroll = maxi(0, editor_song_scroll - 1)
 		elif mode == "map_editor" and editor_song_picker and event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			editor_song_scroll += 1
-		elif mode == "map_editor" and event.button_index == MOUSE_BUTTON_WHEEL_UP and editor_list_rect.has_point(event.position):
-			editor_list_scroll = maxi(0, editor_list_scroll - 1)
-		elif mode == "map_editor" and event.button_index == MOUSE_BUTTON_WHEEL_DOWN and editor_list_rect.has_point(event.position):
-			editor_list_scroll += 1
+		elif mode == "map_editor" and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN] and editor_list_rect.has_point(event.position):
+			var scroll_direction := -1 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1
+			editor_list_scroll = clampi(editor_list_scroll + scroll_direction * 3, 0, maxi(0, editor_lyrics.size() - editor_list_visible))
+			editor_list_manual_scroll = true
+			queue_redraw()
 		elif mode == "map_editor" and event.button_index == MOUSE_BUTTON_LEFT and editor_trim_rect.grow(5.0).has_point(event.position):
 			var trim_fraction := clampf((event.position.x - editor_trim_rect.position.x) / maxf(1.0, editor_trim_rect.size.x), 0.0, 1.0)
 			var trim_time := trim_fraction * duration

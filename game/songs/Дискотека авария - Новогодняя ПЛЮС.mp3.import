@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://ddw4ct2x725g"
+path="res://.godot/imported/Дискотека авария - Новогодняя ПЛЮС.mp3-e1573d811865ffd1c7eaf049ec1944c6.mp3str"
+
+[deps]
+
+source_file="res://songs/Дискотека авария - Новогодняя ПЛЮС.mp3"
+dest_files=["res://.godot/imported/Дискотека авария - Новогодняя ПЛЮС.mp3-e1573d811865ffd1c7eaf049ec1944c6.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4
